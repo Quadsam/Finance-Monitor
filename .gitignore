@@ -189,3 +189,4 @@ digests/
 *.csv
 .env
 .venv
+NOTES.md
