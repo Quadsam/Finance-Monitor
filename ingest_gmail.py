@@ -17,6 +17,7 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 from config import (
     CHASE_ACCOUNT_LAST4,
@@ -98,6 +99,16 @@ DIRECT_DEPOSIT_HINT_RE = re.compile(
 
 DEPOSIT_MATCH_DAYS_BEFORE = 2
 DEPOSIT_MATCH_DAYS_AFTER = 3
+
+# Gmail API retry / pacing settings
+# Standard per-user quota is 6,000 units/min; messages.get(format="full") costs 60 units
+RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503, 504}
+RETRYABLE_403_REASONS = {"rateLimitExceeded", "userRateLimitExceeded"}
+MAX_API_RETRIES = 6
+BASE_BACKOFF_SECONDS = 2.0
+MAX_BACKOFF_SECONDS = 64.0
+MAX_RETRY_AFTER_SECONDS = 120.0
+DEFAULT_FETCH_DELAY_SECONDS = 0.65
 
 class ChaseAlertHTMLParser(HTMLParser):
     """Extract visible lines, 2-column key/value pairs, and 3-column bullet rows."""
@@ -1009,6 +1020,106 @@ def record_balance_snapshot(
     )
 
 
+def _extract_error_reasons(err: HttpError) -> list[str]:
+    if not err.content:
+        return []
+    raw_text = (
+        err.content.decode("utf-8", errors="replace")
+        if isinstance(err.content, bytes)
+        else str(err.content)
+    )
+    try:
+        data = json.loads(raw_text)
+    except ValueError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    err_obj = data.get("error")
+    if not isinstance(err_obj, dict):
+        return []
+    errors = err_obj.get("errors", [])
+    if not isinstance(errors, list):
+        return []
+    return [str(item.get("reason", "")) for item in errors if isinstance(item, dict)]
+
+
+def _parse_retry_after_seconds(resp) -> float | None:
+    if not resp:
+        return None
+    raw = None
+    for key, val in resp.items():
+        if key.lower() == "retry-after":
+            raw = str(val).strip()
+            break
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        retry_dt = parsedate_to_datetime(raw)
+        if retry_dt.tzinfo is None:
+            retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (retry_dt - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_retryable_http_error(err: HttpError) -> tuple[bool, str]:
+    status = int(getattr(err.resp, "status", 0) or 0)
+    if status in RETRYABLE_HTTP_STATUSES:
+        return True, f"HTTP {status}"
+    if status == 403:
+        reasons = _extract_error_reasons(err)
+        matched = [r for r in reasons if r in RETRYABLE_403_REASONS]
+        if matched:
+            return True, f"HTTP 403 ({matched[0]})"
+        reason_label = reasons[0] if reasons else "unknown"
+        return False, f"HTTP 403 ({reason_label})"
+    return False, f"HTTP {status}"
+
+
+def execute_with_backoff(request, label: str = "Gmail API"):
+    """Execute a googleapiclient request with jittered exponential backoff."""
+    for attempt in range(MAX_API_RETRIES + 1):
+        try:
+            return request.execute()
+        except HttpError as err:
+            retryable, reason = _is_retryable_http_error(err)
+            if not retryable:
+                raise
+
+            if attempt >= MAX_API_RETRIES:
+                print(
+                    f"[RATE-LIMIT] {label}: {reason}; "
+                    f"max retries ({MAX_API_RETRIES}) reached."
+                )
+                raise
+
+            retry_after = _parse_retry_after_seconds(err.resp)
+            if retry_after is not None:
+                if retry_after > MAX_RETRY_AFTER_SECONDS:
+                    print(
+                        f"[RATE-LIMIT] {label}: {reason}; server requested "
+                        f"{retry_after:.0f}s wait (> {MAX_RETRY_AFTER_SECONDS:.0f}s cap). "
+                        "Stopping cleanly so you can resume later."
+                    )
+                    raise
+                sleep_seconds = retry_after + random.uniform(0.25, 1.0)
+            else:
+                exp_delay = min(
+                    MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS * (2 ** attempt)
+                )
+                sleep_seconds = exp_delay + random.uniform(0.0, 1.0)
+
+            print(
+                f"[RATE-LIMIT] {label}: {reason} — retrying in {sleep_seconds:.1f}s "
+                f"(attempt {attempt + 1}/{MAX_API_RETRIES})..."
+            )
+            time.sleep(sleep_seconds)
+
+
 def list_matching_message_ids(service, query: str, max_results: int) -> list[str]:
     ids: list[str] = []
     page_token = None
@@ -1018,12 +1129,12 @@ def list_matching_message_ids(service, query: str, max_results: int) -> list[str
         batch_size = 100 if unlimited else min(100, max_results - len(ids))
         if batch_size <= 0:
             break
-        resp = (
+        request = (
             service.users()
             .messages()
             .list(userId="me", q=query, maxResults=batch_size, pageToken=page_token)
-            .execute()
         )
+        resp = execute_with_backoff(request, label="messages.list")
         for msg in resp.get("messages", []):
             ids.append(msg["id"])
         page_token = resp.get("nextPageToken")
@@ -1066,6 +1177,12 @@ def main() -> None:
         action="store_true",
         help="Print structural summary (field names & first lines) of unparsed messages.",
     )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=DEFAULT_FETCH_DELAY_SECONDS,
+        help=f"Seconds to pause between full email fetches (0 to disable). Default: {DEFAULT_FETCH_DELAY_SECONDS}.",
+    )
     args = parser.parse_args()
 
     init_db()
@@ -1086,6 +1203,7 @@ def main() -> None:
     }
     snap_counts = {"inserted": 0, "updated": 0, "unchanged": 0, "unresolved": 0}
     claimed_pending_ids: set[int] = set()
+    fetched_count = 0
 
     with get_connection() as conn:
         for msg_id in message_ids:
@@ -1098,12 +1216,15 @@ def main() -> None:
                     counts["skipped_seen"] += 1
                     continue
 
-            full_msg = (
+            if fetched_count > 0 and args.delay > 0:
+                time.sleep(args.delay)
+            full_msg = execute_with_backoff(
                 service.users()
                 .messages()
-                .get(userId="me", id=msg_id, format="full")
-                .execute()
+                .get(userId="me", id=msg_id, format="full"),
+                label=f"messages.get({msg_id[:8]})",
             )
+            fetched_count += 1
             payload = full_msg.get("payload", {})
             headers = payload.get("headers", [])
             subject = (get_header_values(headers, "Subject") or [""])[0]
@@ -1126,6 +1247,7 @@ def main() -> None:
                         """,
                         (msg_id, received_at, sender_raw, subject),
                     )
+                    conn.commit()
                 continue
 
             html_body, plain_body = extract_body_parts(payload)
@@ -1148,6 +1270,7 @@ def main() -> None:
                         """,
                         (msg_id, received_at, sender_raw, subject),
                     )
+                    conn.commit()
                 continue
 
             if email_kind == "unparsed" or parsed_payload is None:
@@ -1166,6 +1289,7 @@ def main() -> None:
                         """,
                         (msg_id, received_at, sender_raw, subject),
                     )
+                    conn.commit()
                 continue
 
             counts[email_kind] += 1
@@ -1183,6 +1307,7 @@ def main() -> None:
                     """,
                     (msg_id, received_at, sender_raw, subject, email_kind, payload_json),
                 )
+                conn.commit()
             elif email_kind == "transaction_alert":
                 outcome = reconcile_single_alert(
                     conn, msg_id, parsed_payload, None, claimed_pending_ids, last4_map, dry_run=True
