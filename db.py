@@ -1,6 +1,6 @@
 import sqlite3
 from pathlib import Path
-from config import DATA_DIR, DB_PATH
+from config import DB_PATH
 
 BALANCE_SNAPSHOTS_DDL = """
 CREATE TABLE IF NOT EXISTS balance_snapshots (
@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS transactions (
         CHECK (status IN ('pending', 'posted')),
     import_hash TEXT NOT NULL UNIQUE,
     matched_email_id TEXT,
+    to_account_id INTEGER REFERENCES accounts(id),  -- Used by single-row manual transfers
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -69,6 +70,29 @@ CREATE INDEX IF NOT EXISTS idx_tx_amount_date
 {BALANCE_SNAPSHOTS_DDL}
 
 {PROCESSED_EMAILS_DDL}
+
+CREATE TABLE IF NOT EXISTS budgets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    target_cents INTEGER NOT NULL CHECK (target_cents > 0),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS recurring_bills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    due_date TEXT NOT NULL,                     -- ISO YYYY-MM-DD
+    cycle TEXT NOT NULL
+        CHECK (cycle IN ('Weekly', 'Biweekly', 'Monthly', 'Quarterly', 'Yearly')),
+    detected_key TEXT NOT NULL UNIQUE,          -- Normalized merchant key matching app.js
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS dismissed_recurring (
+    detected_key TEXT PRIMARY KEY,
+    dismissed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 
 CREATE TABLE IF NOT EXISTS settlement_program (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,6 +145,7 @@ CREATE TABLE IF NOT EXISTS retirement_snapshots (
 
 
 def get_connection(db_path: Path = DB_PATH) -> sqlite3.Connection:
+    db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -195,6 +220,23 @@ def ensure_migrations(conn: sqlite3.Connection) -> None:
                 )
                 print("Migrated processed_emails (added alert_payload_json column).")
 
+        tx_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
+        }
+        if tx_cols and "to_account_id" not in tx_cols:
+            conn.execute(
+                "ALTER TABLE transactions ADD COLUMN to_account_id INTEGER REFERENCES accounts(id);"
+            )
+            print("Migrated transactions (added to_account_id column).")
+        if tx_cols:
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_tx_to_account
+                    ON transactions(to_account_id);
+                """
+            )
+
         conn.commit()
     except Exception:
         conn.rollback()
@@ -202,10 +244,15 @@ def ensure_migrations(conn: sqlite3.Connection) -> None:
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    with get_connection(db_path) as conn:
-        conn.executescript(SCHEMA_SQL)
-        ensure_migrations(conn)
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = get_connection(db_path)
+    try:
+        with conn:
+            conn.executescript(SCHEMA_SQL)
+            ensure_migrations(conn)
+    finally:
+        conn.close()
     print(f"Database ready at: {db_path}")
 
 
