@@ -66,6 +66,23 @@ OVERDRAFT_NOTICE_RE = re.compile(
 )
 PAST_DUE_BODY_RE = re.compile(r"\bbalance past due\b", re.IGNORECASE)
 
+STATEMENT_READY_RE = re.compile(
+    r"review your latest deposit statement",
+    re.IGNORECASE,
+)
+CREDIT_SUMMARY_RE = re.compile(
+    r"your new credit score is here",
+    re.IGNORECASE,
+)
+CREDIT_SUMMARY_SUBJ_RE = re.compile(
+    r"^here['\u2019]s your latest credit summary\b",
+    re.IGNORECASE,
+)
+NEW_DEVICE_ALERT_RE = re.compile(
+    r"signed in with a new device",
+    re.IGNORECASE,
+)
+
 ACCOUNT_LAST4_RE = re.compile(r"\([.\u2026\s]*([A-Za-z0-9]{4})\s*\)")
 SIGNED_AMOUNT_RE = re.compile(
     r"^\s*(?P<paren>\()?\s*(?P<sign1>[-+\u2212])?\s*\$?\s*(?P<sign2>[-+\u2212])?\s*"
@@ -572,6 +589,26 @@ def parse_chase_email(
         PAST_DUE_BODY_RE.search(full_text) or "credit report" in full_text.lower()
     ):
         return "ignored", {"reason": "credit-report past-due alert"}, summary
+
+    # 1d. Informational statement-ready notice
+    if (
+        STATEMENT_READY_RE.search(full_text)
+        or subj_low == "your latest statement is now available"
+    ):
+        return "ignored", {"reason": "statement ready notice"}, summary
+
+    # 1e. Informational credit summary / credit score update
+    if CREDIT_SUMMARY_RE.search(full_text) or CREDIT_SUMMARY_SUBJ_RE.search(
+        subject.strip()
+    ):
+        return "ignored", {"reason": "credit summary notice"}, summary
+
+    # 1f. Informational new-device sign-in alert (keep tighter than all security alerts)
+    if (
+        subj_low == "chase security alert: you signed in with a new device"
+        or NEW_DEVICE_ALERT_RE.search(full_text)
+    ):
+        return "ignored", {"reason": "new device sign-in alert"}, summary
 
     # 2. Instant debit card transaction alert
     headline_match = DEBIT_HEADLINE_RE.search(full_text)
