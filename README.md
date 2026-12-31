@@ -162,3 +162,11 @@ python status.py --top 25 --stale-days 10
 ## License
 
 Licensed under the [GNU General Public License v3.0](LICENSE).
+
+## Local API
+
+See [API.md](API.md) for the local HTTP API contract served by `frontend/localhost.py` (`127.0.0.1`-only with `X-Session-Token` session auth).
+
+- **Status:** In transition from the frontend's initial `finance.vault` blob endpoints to direct SQLite (`finance.db`) endpoints.
+- **Conventions:** Exact integer cents, negative outflows / positive inflows, ISO `YYYY-MM-DD` dates, and string IDs.
+- **Surface:** `GET /api/snapshot` (full UI dataset), `GET /api/status` (health & ingestion summary), targeted CRUD on `/api/accounts`, `/api/tx`, `/api/budgets`, `/api/bills`, and `/api/goals`, plus `POST /api/dismissed`.
