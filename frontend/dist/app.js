@@ -11,6 +11,8 @@ const icons = {
   Budgets: 'M10 3a9 9 0 1 0 11 11H10zM14 2v8h8a9 9 0 0 0-8-8Z',
   Recurring: 'M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-1v2a3 3 0 0 1-3 3H3',
   Goals: 'M21 12a9 9 0 1 1-9-9M17 12a5 5 0 1 1-5-5m0 5 6-6m0 0h3l1-3-3 0V1l-2 2v4',
+  Debt: 'M3 5h18v14H3z M3 10h18 M6 15h4',
+  Retirement: 'M3 3v18h18 M6 15l5-5 3 3 7-8 M16 5h5v5',
   card: 'M3 5h18v14H3zM3 10h18M6 15h4',
   Settings:
     'M10 2h4l.7 2.6 2 .9 2.6-1 2 3.5-2 2 .1 3.5 2 2.1-2 3.5-2.6-.8-2.1 1-.7 2.7h-4l-.8-2.7-2-1-2.6.8-2-3.5 2-2.1V10l-2-2 2-3.5 2.6 1 2-.9zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',
@@ -305,6 +307,8 @@ function render() {
   }
   let dated = ['Overview', 'Transactions', 'Budgets'].includes(page);
 
+  const tracking = Array.isArray(data.settlement_program);
+  const readOnly = page === 'Debt' || page === 'Retirement';
   let primary = {
     Accounts: ['Add account', 'accounts'],
     Budgets: ['Set budget', 'budgets'],
@@ -315,7 +319,7 @@ function render() {
   document.body.classList.remove('open');
   root.innerHTML =
     '<div class="shade" data-do="menu"></div><aside>' +
-    navs
+    (tracking ? [...navs, ['Tracking', 'Debt', 'Retirement']] : navs)
       .map(
         ([h, ...list]) =>
           (h ? '<div class="navtitle">' + h + '</div>' : '') + list.map(nav).join(''),
@@ -346,7 +350,7 @@ function render() {
         '</div>'
       : '') +
     btn(document.body.classList.contains('dark') ? 'Light' : 'Dark', 'theme', 'btn') +
-    '<button class="btn primary" data-do="edit:' +
+    (readOnly ? '' : '<button class="btn primary" data-do="edit:' +
     primary[1] +
     '" aria-label="' +
     primary[0] +
@@ -356,12 +360,14 @@ function render() {
     ic('plus', 18) +
     '<span>' +
     primary[0] +
-    '</span></button></div></div><section id="body"></section></div></main>';
+    '</span></button>') + '</div></div><section id="body"></section></div></main>';
   if (dated) {
     $('[data-do=next]').disabled = period === current;
     $('[data-do=prev]').disabled = period <= '1900-01-01';
   }
   $('#body').innerHTML =
+    page === 'Debt' ? debtView() :
+    page === 'Retirement' ? retirementView() :
     page === 'Overview'
       ? overview()
       : page === 'Transactions'
@@ -474,7 +480,7 @@ function overview() {
     '</div><div class="rows">' +
     (bills().slice(0, 5).map(billRow).join('') ||
       empty('No bills scheduled.', 'edit:bills', 'Add bill')) +
-    '</div></div></div>'
+    '</div></div></div>' + gmailHealth()
   );
 }
 
@@ -948,6 +954,69 @@ function progress(val, total, c = '#009982') {
     c +
     '"></i></div>'
   );
+}
+
+function detailRow(label, value) {
+  return '<div class="row"><span class="grow">' + esc(label) + '</span><b>' + value + '</b></div>';
+}
+
+function debtView() {
+  const programs = (data.settlement_program || []).map(program =>
+    '<div class="card"><h2>' + esc(program.provider_name) + '</h2>' +
+    detailRow('Escrow balance', money(program.escrow_balance_cents)) +
+    detailRow('Monthly draft', money(program.monthly_draft_cents)) +
+    detailRow('Draft day', esc(program.draft_day)) +
+    detailRow('Settlement fee', esc(program.settlement_fee_bps / 100) + '%') + '</div>'
+  );
+  const debts = data.debts.map(debt =>
+    '<div class="card"><div class="between"><h2>' + esc(debt.creditor_name) +
+    '</h2><span class="pill">' + esc(debt.status.replaceAll('_', ' ')) + '</span></div>' +
+    detailRow('Original debt', money(debt.original_enrolled_cents)) +
+    detailRow('Reported balance', debt.current_reported_cents == null ? 'Not reported' : money(debt.current_reported_cents)) +
+    (debt.negotiated_settlement_cents == null ? '' :
+      detailRow('Negotiated settlement', money(debt.negotiated_settlement_cents))) + '</div>'
+  );
+  return '<div class="cards">' + (programs.join('') || '<div class="card">No settlement program.</div>') +
+    '</div><h2 style="margin:24px 0 12px">Enrolled debts</h2><div class="cards">' +
+    (debts.join('') || '<div class="card">No enrolled debts.</div>') + '</div>';
+}
+
+function retirementView() {
+  const accounts = new Map();
+  for (const snapshot of data.retirement) {
+    const name = snapshot.account_name;
+    if (!accounts.has(name)) accounts.set(name, []);
+    accounts.get(name).push(snapshot);
+  }
+  if (!accounts.size) return '<div class="card">' + empty('No retirement snapshots yet.') + '</div>';
+  const cards = [];
+  for (const [name, snapshots] of accounts) {
+    snapshots.sort((a, b) => b.as_of_date.localeCompare(a.as_of_date));
+    const latest = snapshots[0];
+    const values = snapshots.map(s => s.balance_cents).reverse();
+    const chart = values.length > 1
+      ? '<svg viewBox="0 0 320 90" role="img" aria-label="Balance history"><path fill="none" stroke="#009982" stroke-width="3" d="' +
+        line(values, 320, 90, 5).path + '"/></svg>'
+      : '';
+    cards.push('<div class="card"><h2>' + esc(name) + '</h2>' +
+      detailRow('Latest balance', money(latest.balance_cents)) + chart +
+      (latest.contribution_bps == null ? '' : detailRow('Contribution', esc(latest.contribution_bps / 100) + '%')) +
+      (latest.employer_match_cap_bps == null ? '' : detailRow('Employer match cap', esc(latest.employer_match_cap_bps / 100) + '%')) +
+      '<h3>Snapshots</h3>' + snapshots.map(s => detailRow(s.as_of_date, money(s.balance_cents))).join('') +
+      '</div>');
+  }
+  return '<div class="cards">' + cards.join('') + '</div>';
+}
+
+function gmailHealth() {
+  if (!health?.gmail) return '';
+  const gmail = health.gmail;
+  const latest = gmail.latest_received_at ? new Date(gmail.latest_received_at).toLocaleString() : 'No emails yet';
+  return '<div class="card"><h2>Gmail activity</h2>' +
+    detailRow('Emails processed', esc(gmail.total_processed)) +
+    detailRow('Awaiting CSV match', esc(gmail.awaiting_csv_link)) +
+    detailRow('Aged unmatched alerts', esc(health.pending?.aged_placeholders?.length ?? 'Unavailable')) +
+    detailRow('Latest email', esc(latest)) + '</div>';
 }
 
 function collection() {
