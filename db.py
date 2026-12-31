@@ -2,7 +2,33 @@ import sqlite3
 from pathlib import Path
 from config import DATA_DIR, DB_PATH
 
-SCHEMA_SQL = """
+BALANCE_SNAPSHOTS_DDL = """
+CREATE TABLE IF NOT EXISTS balance_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id),
+    as_of TEXT NOT NULL,                        -- YYYY-MM-DD (csv/eod) or ISO timestamp (email_available)
+    balance_cents INTEGER NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('csv_import', 'email_eod', 'email_available', 'manual')),
+    source_ref TEXT,                            -- CSV filename or Gmail message_id
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (account_id, as_of, source)
+);
+"""
+
+PROCESSED_EMAILS_DDL = """
+CREATE TABLE IF NOT EXISTS processed_emails (
+    message_id TEXT PRIMARY KEY,
+    received_at TEXT NOT NULL,
+    sender TEXT,
+    subject TEXT,
+    email_kind TEXT CHECK (email_kind IN ('transaction_alert', 'eod_balance', 'available_balance', 'ignored', 'unparsed')),
+    linked_transaction_id INTEGER REFERENCES transactions(id),
+    alert_payload_json TEXT,
+    processed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
+SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
@@ -40,26 +66,9 @@ CREATE INDEX IF NOT EXISTS idx_tx_account_date
 CREATE INDEX IF NOT EXISTS idx_tx_amount_date
     ON transactions(amount_cents, posting_date);
 
-CREATE TABLE IF NOT EXISTS balance_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    account_id INTEGER NOT NULL REFERENCES accounts(id),
-    as_of TEXT NOT NULL,                        -- ISO YYYY-MM-DD (or timestamp for email_eod)
-    balance_cents INTEGER NOT NULL,
-    source TEXT NOT NULL CHECK (source IN ('csv_import', 'email_eod', 'manual')),
-    source_ref TEXT,                            -- CSV filename or Gmail message_id
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE (account_id, as_of, source)
-);
+{BALANCE_SNAPSHOTS_DDL}
 
-CREATE TABLE IF NOT EXISTS processed_emails (
-    message_id TEXT PRIMARY KEY,
-    received_at TEXT NOT NULL,
-    sender TEXT,
-    subject TEXT,
-    email_kind TEXT CHECK (email_kind IN ('transaction_alert', 'eod_balance', 'ignored', 'unparsed')),
-    linked_transaction_id INTEGER REFERENCES transactions(id),
-    processed_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
+{PROCESSED_EMAILS_DDL}
 
 CREATE TABLE IF NOT EXISTS settlement_program (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,10 +130,82 @@ def get_connection(db_path: Path = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def ensure_migrations(conn: sqlite3.Connection) -> None:
+    try:
+        bs_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'balance_snapshots'"
+        ).fetchone()
+        if bs_row and "'email_available'" not in bs_row["sql"]:
+            conn.execute("DROP TABLE IF EXISTS balance_snapshots_new;")
+            conn.execute(
+                BALANCE_SNAPSHOTS_DDL.replace(
+                    "CREATE TABLE IF NOT EXISTS balance_snapshots",
+                    "CREATE TABLE balance_snapshots_new",
+                    1,
+                )
+            )
+            conn.execute(
+                """
+                INSERT INTO balance_snapshots_new (
+                    id, account_id, as_of, balance_cents, source, source_ref, created_at
+                )
+                SELECT id, account_id, as_of, balance_cents, source, source_ref, created_at
+                FROM balance_snapshots;
+                """
+            )
+            conn.execute("DROP TABLE balance_snapshots;")
+            conn.execute("ALTER TABLE balance_snapshots_new RENAME TO balance_snapshots;")
+            print("Migrated balance_snapshots (added 'email_available' source).")
+
+        pe_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'processed_emails'"
+        ).fetchone()
+        if pe_row:
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(processed_emails)").fetchall()
+            }
+            if "'available_balance'" not in pe_row["sql"]:
+                payload_expr = "alert_payload_json" if "alert_payload_json" in cols else "NULL"
+                conn.execute("DROP TABLE IF EXISTS processed_emails_new;")
+                conn.execute(
+                    PROCESSED_EMAILS_DDL.replace(
+                        "CREATE TABLE IF NOT EXISTS processed_emails",
+                        "CREATE TABLE processed_emails_new",
+                        1,
+                    )
+                )
+                conn.execute(
+                    f"""
+                    INSERT INTO processed_emails_new (
+                        message_id, received_at, sender, subject, email_kind,
+                        linked_transaction_id, alert_payload_json, processed_at
+                    )
+                    SELECT message_id, received_at, sender, subject, email_kind,
+                           linked_transaction_id, {payload_expr}, processed_at
+                    FROM processed_emails;
+                    """
+                )
+                conn.execute("DROP TABLE processed_emails;")
+                conn.execute("ALTER TABLE processed_emails_new RENAME TO processed_emails;")
+                print("Migrated processed_emails (added 'available_balance' kind).")
+            elif "alert_payload_json" not in cols:
+                conn.execute(
+                    "ALTER TABLE processed_emails ADD COLUMN alert_payload_json TEXT;"
+                )
+                print("Migrated processed_emails (added alert_payload_json column).")
+
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def init_db(db_path: Path = DB_PATH) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with get_connection(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        ensure_migrations(conn)
     print(f"Database ready at: {db_path}")
 
 

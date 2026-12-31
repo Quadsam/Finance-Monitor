@@ -18,3 +18,7 @@ CHASE_ALERT_SENDER = "no.reply.alerts@chase.com"
 # Local Ollama model name (we'll choose this when wiring advisor/)
 OLLAMA_MODEL = None
 OLLAMA_NUM_CTX = 4096
+
+# Map account ending characters to accounts.name
+# Example: {"1234": "Checking", "5678": "Savings"}
+CHASE_ACCOUNT_LAST4: dict[str, str] = {}
