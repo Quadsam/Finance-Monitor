@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; font-src 'self' file: data:; img-src data:; connect-src 'self'; form-action 'none'; base-uri 'none'; object-src 'none'"
+    />
+    <meta name="session" content="SESSION_TOKEN" />
+    <title>Overview</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="dist/style.css" />
+    <script src="dist/app.js" defer></script>
+  </head>
+  <body>
+    <div id="root"></div>
+
+    <dialog id="dialog"></dialog>
+    <div id="toast" role="status"></div>
+    <noscript>Enable JavaScript to use this dashboard.</noscript>
+  </body>
+</html>
