@@ -50,8 +50,7 @@ const esc = (s) =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
   );
 
-const id = () => crypto.randomUUID(),
-  pad = (n) => String(n).padStart(2, '0'),
+const pad = (n) => String(n).padStart(2, '0'),
   iso = (d) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join('-'),
   day = (s) => new Date(s + 'T12:00:00'),
   shift = (s, n) => {
@@ -130,6 +129,7 @@ try {
   document.body.classList.toggle('dark', localStorage.getItem('darkMode') === 'true');
 } catch {}
 let data = blank(),
+  health = null,
   page = 'Overview',
   period = current,
   range = 6,
@@ -137,7 +137,9 @@ let data = blank(),
   catFilter = '',
   acctFilter = '',
   limit = 60,
-  vault = null,
+  unlocked = false,
+  polling = false,
+  revision = 0,
   busy = false;
 
 const endDate = () => (period === current ? today : shift(month(period, 1), -1)),
@@ -207,44 +209,64 @@ const navs = [
 ];
 const nav = (n) => btn(n, 'nav:' + n, 'nav ' + (page === n ? 'active' : ''), n);
 
-async function api(route, options = {}) {
-  const token = document.querySelector('meta[name=session]').content;
+async function api(route, method = 'GET', payload) {
+  const headers = { 'X-Session-Token': document.querySelector('meta[name=session]').content };
+  if (payload !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch('/api/' + route, {
-    ...options,
+    method,
     cache: 'no-store',
-    headers: { 'X-Session-Token': token, ...options.headers },
+    headers,
+    body: JSON.stringify(payload),
   });
-  if (response.status === 412)
-    throw Error('Another tab changed your data. Reload before saving again.');
-  if (response.status === 413) throw Error('Vault exceeds the 25 MB limit.');
-  if (!response.ok)
-    throw Error('Cannot access your vault. Check the server and folder permissions.');
-  return response;
+  if (response.status === 401 && !route.startsWith('auth')) {
+    lockScreen();
+    throw new DOMException('Dashboard locked', 'AbortError');
+  }
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error || 'Request failed.');
+  return result;
+}
+
+function applySnapshot(snapshot) {
+  data = { ...blank(), ...snapshot };
+  suggestions = detect(data.tx);
+  revision++;
+}
+
+async function openDashboard() {
+  const snapshot = await api('snapshot');
+  applySnapshot(snapshot);
+  unlocked = true;
+  period = current;
+  go(data.accounts.length ? 'Overview' : 'Accounts');
+  if (!busy && page === 'Overview') poll();
 }
 
 async function startScreen() {
-  document.title = 'Personal vault';
+  document.title = 'Dashboard login';
   document.body.classList.remove('open');
   root.innerHTML =
-    '<section class="start-screen"><div class="card start-card" id="login">Checking local storage…</div></section>';
+    '<section class="start-screen"><div class="card start-card" id="login">Checking login…</div></section>';
   const panel = $('#login');
   if (location.protocol === 'file:') {
-    panel.textContent = 'Run Start.cmd to open the dashboard with local storage.';
+    panel.textContent = 'Open the dashboard through the local server.';
     return;
   }
   try {
-    const { exists } = await (await api('status')).json();
+    const auth = await api('auth');
+    if (!panel.isConnected) return;
+    if (auth.unlocked) return await openDashboard();
+    const exists = auth.configured;
     panel.innerHTML = `
  <span class="bubble">${ic('lock', 22)}</span>
  <h1>${exists ? 'Welcome back' : 'Create a password'}</h1>
- <p>${exists ? 'Unlock your local dashboard.' : 'Your encrypted data stays in this folder. Use at least 12 characters. There is no password recovery.'}</p>
+ <p>${exists ? 'Unlock your local dashboard.' : 'Use at least 12 characters. This password protects access to the dashboard.'}</p>
  <form autocomplete="off">
  <label>Password<input name="pass" required type="password" minlength="12" autocomplete="${exists ? 'current-password' : 'new-password'}"></label>
  ${exists ? '' : '<label>Confirm password<input name="check" required type="password" minlength="12" autocomplete="new-password"></label>'}
  <div id="err" role="alert"></div>
  <button class="btn primary full">${exists ? 'Unlock' : 'Create password'}</button>
- </form>
- ${exists ? '' : '<small>Already have a vault? Before setup, copy it to data/finance.vault and refresh.</small>'}`;
+ </form>`;
     panel.querySelector('form').onsubmit = async (e) => {
       e.preventDefault();
       if (busy) return;
@@ -255,29 +277,23 @@ async function startScreen() {
         const f = new FormData(form);
         const pass = f.get('pass');
         if (!exists && pass !== f.get('check')) throw Error('Passwords do not match.');
-        const result = await accessVault(pass, exists);
-        if (!panel.isConnected) return;
-        vault = result.v;
-        data = result.d;
-        suggestions = detect(data.tx);
-        lastActive = Date.now();
-        period = current;
-        go(data.accounts.length ? 'Overview' : 'Accounts');
+        await api(exists ? 'auth/unlock' : 'auth/setup', 'POST', { password: pass });
+        if (panel.isConnected) await openDashboard();
       } catch (error) {
-        panel.querySelector('#err').textContent = error.message;
+        if (panel.isConnected) panel.querySelector('#err').textContent = error.message;
       } finally {
         busy = false;
         form.querySelector('button').disabled = false;
+        if (unlocked && page === 'Overview') poll();
       }
     };
   } catch {
-    panel.textContent =
-      'Start the dashboard with Start.cmd and reopen the address printed there.';
+    if (panel.isConnected) panel.textContent = 'Check that the local dashboard server is running and reload.';
   }
 }
 
 function render() {
-  if (!vault) return startScreen();
+  if (!unlocked) return startScreen();
 
   document.title = page;
   let fresh = iso(new Date());
@@ -307,10 +323,10 @@ function render() {
       .join('') +
     '<div class="bottom">' +
     nav('Settings') +
-    '<button class="user" data-do="vault"><span class="bubble">' +
+    '<button class="user" data-do="workspace"><span class="bubble">' +
     ic('lock') +
     '</span><div class="grow"><b>' +
-    'Personal vault' +
+    'Dashboard access' +
     '</b><small>' +
     'Saved locally' +
     '</small></div>' +
@@ -320,7 +336,7 @@ function render() {
     '<h1>' +
     page +
     '</h1>' +
-    btn('Vault', 'vault', 'link mobile', 'lock') +
+    btn('Lock', 'workspace', 'link mobile', 'lock') +
     '</div><div class="actions">' +
     (dated
       ? '<div class="btn date">' +
@@ -903,6 +919,7 @@ root.oninput = (e) => {
   }
 };
 root.onchange = (e) => {
+  if (!['account', 'category'].includes(e.target.id)) return;
   if (e.target.id === 'account') acctFilter = e.target.value;
   if (e.target.id === 'category') catFilter = e.target.value;
   limit = 60;
@@ -1008,14 +1025,10 @@ function collection() {
 }
 
 function settings() {
-  return (
-    '<div class="card single"><h2>' +
-    'Personal vault</h2><p>Changes save to data/finance.vault. Lock your vault before moving the file.</p><div class="tools">' +
-    btn('Lock vault', 'lock', 'btn primary', 'lock') +
-    btn('Save backup', 'backup', 'btn', 'csv') +
-    '</div><h2>Moving to another PC</h2><p>Stop the server. Copy the folder including data to the other PC, run Start.cmd and unlock with your password. Keep the file on a local drive outside cloud sync and source control.</p><h2>Privacy</h2><p>Data stays in this tab and your selected encrypted file. Lock before stepping away. An idle check locks the vault after about 15 minutes, discarding unfinished forms.</p>' +
-    '</div>'
-  );
+  return '<div class="card single"><h2>Dashboard access</h2>' +
+    '<p>The server locks the dashboard after inactivity. Your password controls access to the web interface.</p>' +
+    btn('Lock dashboard', 'lock', 'btn primary', 'lock') +
+    '<h2>Local storage</h2><p>Financial records are stored in finance.db. Use a VeraCrypt container for the data folder to encrypt files on disk.</p></div>';
 }
 
 function modal(title, body, onSave, label = 'Save', extra = '') {
@@ -1046,7 +1059,7 @@ function modal(title, body, onSave, label = 'Save', extra = '') {
     try {
       await onSave(Object.fromEntries(new FormData(e.target)));
     } catch (err) {
-      if (err.name !== 'AbortError') $('#err').textContent = err.message;
+      if (err.name !== 'AbortError' && $('#err')) $('#err').textContent = err.message;
     } finally {
       busy = false;
       if (submit) submit.disabled = false;
@@ -1106,15 +1119,30 @@ const select = (label, name, arr, v) =>
   '</select></label>';
 const pair = (a, b) => '<div class="pair">' + a + b + '</div>';
 
-async function commit(fn) {
-  if (!vault) throw Error('Open a vault before editing.');
-  const active = vault;
-  const next = structuredClone(data);
-  fn(next);
-  await writeVault(active, next);
-  if (vault !== active) throw Error('The vault was locked. Reopen to check your changes.');
-  data = next;
+async function write(resource, key, payload) {
+  const route = key ? resource + '/' + encodeURIComponent(key) : resource;
+  const method = payload === undefined ? 'DELETE' : key ? 'PATCH' : 'POST';
+  const result = await api(route, method, payload);
+  if (resource === 'dismissed') {
+    (data.dismissed ??= []).push(result.detected);
+  } else if (method === 'DELETE') {
+    data[resource] = data[resource].filter(row => row.id !== key);
+  } else if (resource !== 'import-csv') {
+    const { data_version, ...row } = result;
+    const index = data[resource].findIndex(item => item.id === row.id);
+    if (index < 0) data[resource].push(row);
+    else data[resource][index] = row;
+  }
+  revision++;
   suggestions = detect(data.tx);
+  try {
+    applySnapshot(await api('snapshot'));
+  } catch (error) {
+    if (!unlocked) throw error;
+    data.data_version = null;
+    return { ...result, refreshFailed: true };
+  }
+  return result;
 }
 
 function edit(k, key, after) {
@@ -1151,7 +1179,7 @@ function edit(k, key, after) {
         'number',
         'step=".01"',
       ) +
-      '<p class="muted">Use the current posted balance, excluding pending purchases. Your first CSV adds history without changing this balance by default.</p>';
+      '<p class="muted">Use the current posted balance, excluding pending purchases. Imported bank balances can update this amount.</p>';
   else if (k === 'budgets')
     s =
       select('Category', 'name', categories, x.name) +
@@ -1177,7 +1205,7 @@ function edit(k, key, after) {
     title,
     s,
     async (f) => {
-      let item = { ...f, id: key || id(), name: f.name.trim() };
+      let item = { ...f, name: f.name.trim() };
       if (!item.name) throw Error('Please enter a name.');
       for (let n of ['amount', 'opening', 'target']) if (n in item) item[n] = cents(item[n]);
       if (k === 'bills') {
@@ -1185,12 +1213,7 @@ function edit(k, key, after) {
         if (data.bills.some(b => b.id !== key && merchant(b.name) === merchant(item.name)))
           throw Error('A bill already exists for this merchant.');
       }
-      if (k === 'accounts') {
-        if (key) {
-          item.opening += x.opening - amt(x);
-          item.through = x.through;
-        } else item.through = null;
-      }
+      if (k === 'accounts' && key && item.opening === amt(x)) delete item.opening;
       if (k === 'tx') {
         if (f.kind === 'Expense' || (f.kind === 'Transfer' && (!imported || x.amount < 0)))
           item.amount *= -1;
@@ -1204,18 +1227,16 @@ function edit(k, key, after) {
         data[k].some((o) => o.id !== key && o.name.toLowerCase() === item.name.toLowerCase())
       )
         throw Error('An entry already exists for this name or category.');
-      if (k === 'tx' && x.status) item.status = x.status;
-      if (k === 'tx' && x.source) {
-        if (imported && x.a !== item.a)
+
+      if (k === 'tx' && imported) {
+        if (x.a !== item.a)
           throw Error(
             'To change accounts, delete this imported entry and reimport it in the correct account.',
           );
-        item.source = x.source;
+        delete item.a;
       }
-      await commit((d) => {
-        if (key) d[k][d[k].findIndex((o) => o.id === key)] = item;
-        else d[k].push(item);
-      });
+      if (k === 'tx' && key && x.to && f.kind !== 'Transfer') item.to = null;
+      const result = await write(k, key, item);
       if (after && k === 'accounts') {
         render();
         return after === 'tx' ? edit('tx') : importCSV();
@@ -1224,7 +1245,7 @@ function edit(k, key, after) {
         period = month(item.date);
         catFilter = query = acctFilter = '';
       }
-      done('Saved to your vault');
+      done(result.refreshFailed ? 'Saved. Refresh pending.' : 'Saved');
     },
     'Save',
     key ? btn('Delete', 'delete:' + k + ':' + key, 'btn danger') : '',
@@ -1235,9 +1256,9 @@ function edit(k, key, after) {
     function cond() {
       $('#conditional').innerHTML =
         kind.value === 'Transfer' && imported
-          ? '<p>This CSV row records only the ' +
+          ? '<p>This imported row records only the ' +
             (x.amount > 0 ? 'incoming' : 'outgoing') +
-            ' side. Import the other account separately.</p>'
+            ' side. The other account is tracked separately.</p>'
           : kind.value === 'Transfer'
             ? data.accounts.length > 1
               ? select(
@@ -1269,8 +1290,8 @@ function remove(k, key) {
     'Delete ' + singular[k] + '?',
     '<p>This removes the record and updates your totals. This cannot be undone.</p>',
     async () => {
-      await commit((d) => (d[k] = d[k].filter((t) => t.id !== key)));
-      done('Deleted');
+      const result = await write(k, key);
+      done(result.refreshFailed ? 'Deleted. Refresh pending.' : 'Deleted');
     },
     'Delete',
   );
@@ -1325,292 +1346,89 @@ function details() {
   );
 }
 
-function parseCSV(text, a) {
-  let matrix = [],
-    row = [],
-    v = '',
-    quoted = false;
-  for (let i = 0; i <= text.length; i++) {
-    let c = text[i] ?? '\n';
-    if (c === '"') {
-      if (quoted && text[i + 1] === '"') {
-        v += '"';
-        i++;
-      } else quoted = !quoted;
-    } else if (!quoted && (c === ',' || c === '\n' || c === '\r')) {
-      row.push(v.trim());
-      v = '';
-      if (c !== ',') {
-        if (row.some(Boolean)) matrix.push(row);
-        row = [];
-      }
-    } else v += c;
-  }
-  if (quoted || matrix.length < 2) throw Error('The CSV is empty or has unmatched quotes.');
-  const head = matrix.shift().map((x) => x.trim().toLowerCase());
-  const dateHeader = ['posting date', 'posted date', 'date'].find((h) => head.includes(h));
-  const cols = [dateHeader, 'description', 'amount'].map((x) => head.indexOf(x));
-  if (cols.includes(-1))
-    throw Error(
-      'Use Date (or Posting Date or Posted Date), Description and Amount. Expenses must be negative.',
-    );
-
-  let matches = new Map(),
-    existing = new Set(data.tx.map((t) => t.source)),
-    duplicates = 0,
-    pending = 0,
-    out = [];
-  for (let [i, row] of matrix.entries()) {
-    const status = row[head.indexOf('posting status')];
-    if (status && status.toLowerCase() !== 'posted') {
-      pending++;
-      continue;
-    }
-    let [s, n, v] = cols.map((j) => row[j]),
-      m = s?.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/),
-      date = m ? m[3] + '-' + pad(m[1]) + '-' + pad(m[2]) : s;
-    if (
-      !n ||
-      !/^\d{4}-\d\d-\d\d$/.test(date) ||
-      iso(day(date)) !== date ||
-      date > today ||
-      date < '1900-01-01' ||
-      !v
-    )
-      throw Error(
-        'Check the date, amount and description on row ' +
-          (i + 2) +
-          '. Only posted transactions through today are supported.',
-      );
-    let amount = cents(v.replace(/(\.\d{2})0+$/, '$1'));
-    if (!amount) continue;
-
-    let base = JSON.stringify([a, date, n, amount]),
-      count = matches.get(base) || 0;
-    matches.set(base, count + 1);
-
-    const legacy = base + '#' + count;
-    const transactionId = row[head.indexOf('transaction id')];
-    const source = transactionId ? JSON.stringify([a, transactionId]) : legacy;
-    if (existing.has(source) || existing.has(legacy)) {
-      duplicates++;
-      continue;
-    }
-    existing.add(source);
-    const bankCategory = row[head.indexOf('transaction category')] || '';
-    const transfer =
-      /\b(xfer|transfer)\b.*\b(from|to|chk|sav|checking|savings)\b/i.test(n) ||
-      /^transfers?$/i.test(bankCategory);
-    let cat = transfer
-      ? 'Transfer'
-      : amount > 0
-        ? 'Income'
-        : /walmart|smith.s|trader joe|grocery|whole foods/i.test(n)
-          ? 'Groceries'
-          : /amazon|target/i.test(n)
-            ? 'Shopping'
-            : /shell|chevron|uber/i.test(n)
-              ? 'Transport'
-              : /starbucks|restaurant|chipotle/i.test(n)
-                ? 'Dining'
-                : 'Other';
-    out.push({ id: id(), source, date, name: n, amount, cat, a });
-  }
-  return { out, duplicates, pending };
-}
-
 function importCSV() {
   if (!data.accounts.length) return edit('accounts', null, 'csv');
   modal(
     'Import CSV',
     select('Destination account', 'a', accts()) +
       '<label>Bank export<input type="file" name="csv" required accept=".csv,text/csv"></label>' +
-      '<p class="muted">Use Date, Description and Amount columns. Posting Date or Posted Date also works. Expenses must be negative. Balance columns are ignored.</p>',
-
-    async (f) => {
-      if (f.csv.size > 5000000) throw Error('Choose a file under 5 MB.');
-      let { out, duplicates, pending } = parseCSV(await f.csv.text(), f.a);
-      if (!out.length)
-        throw Error('No new rows. ' + duplicates + ' duplicates, ' + pending + ' unposted.');
-      if (out.length > 3000)
-        throw Error('Please split this export into batches of up to 3,000 rows.');
-
-      reviewImport(f.a, out, duplicates, pending);
-    },
-    'Review',
-  );
-}
-
-function addRows(d, accountId, rows) {
-  const account = d.accounts.find((x) => x.id === accountId);
-  for (const { included, ...row } of rows) {
-    if (included) account.opening -= row.amount;
-    if (!account.through || row.date > account.through) account.through = row.date;
-    d.tx.push(row);
-  }
-}
-
-function reviewImport(accountId, out, duplicates, pending) {
-  const account = data.accounts.find((x) => x.id === accountId);
-  const history = data.tx.filter((t) => t.a === accountId && t.source && t.source !== 'manual');
-  const cutoff = account.through || sorted(history)[0]?.date;
-  const first = !cutoff;
-  const known = new Set(
-    data.tx
-      .filter((t) => isPosted(t) && t.a !== accountId && t.cat === 'Transfer')
-      .map((t) => t.date + '|' + t.amount),
-  );
-  const items = out
-    .map((t, i) => {
-      const paired = known.has(t.date + '|' + -t.amount);
-      const included = first || t.date < cutoff;
-      return `<div class="import-row">
- <div class="between"><b>${esc(t.name)}</b>${money(t.amount)}</div>
- <small>${t.date}${paired ? ' · Possible transfer match' : ''}</small>
- <select aria-label="Category" name="r${i}">${options([...(t.amount > 0 ? ['Income'] : categories), 'Transfer', 'Skip'], t.cat)}</select>
- <label><input name="h${i}" type="checkbox" ${included ? 'checked' : ''}> Already in balance</label></div>`;
-    })
-    .join('');
-  modal(
-    'Review import',
-    `
- <p>${esc(account.name)} · ${out.length} new · ${duplicates} duplicates · ${pending} unposted</p>
- <p class="muted">${first ? 'First import keeps your entered balance. Uncheck purchases or deposits made since that balance.' : 'Older than ' + cutoff + ' defaults to history. Check any same-day entries already counted.'} Review transfer suggestions. Import each side in its own account.</p>
- <div class="notice" id="projection"></div>
- <div class="scroll">${items}</div>`,
-    async () => {
-      const selected = selection();
-      if (!selected.length) throw Error('Select at least one row.');
-      await commit((d) => addRows(d, accountId, selected));
-      period = month(sorted(selected)[0].date);
-      dialog.close();
-      go('Transactions');
-      toast(selected.length + ' rows imported');
+      '<p class="muted">Choose a bank export up to 5 MB.</p>',
+    async ({ a, csv }) => {
+      if (csv.size > 5000000) throw Error('Choose a file no larger than 5 MB.');
+      const result = await write('import-csv', null, {
+        account_id: a,
+        csv_text: await csv.text(),
+        filename: csv.name,
+      });
+      done(result.inserted + ' added · ' + result.skipped + ' skipped · ' +
+        result.stale_pending_cleared + ' pending cleared · ' + result.snapshots_recorded + ' balances saved' +
+        (result.refreshFailed ? ' · Refresh pending' : ''));
     },
     'Import',
   );
-  const controls = dialog.querySelector('form').elements;
-  function selection() {
-    return out
-      .map((row, i) => ({
-        ...row,
-        cat: controls['r' + i].value,
-        included: controls['h' + i].checked,
-      }))
-      .filter((t) => t.cat !== 'Skip');
-  }
-  const before = amt(account);
-  function preview() {
-    const change = sum(selection(), (t) => (t.included ? 0 : t.amount));
-    $('#projection').textContent = 'Balance: ' + usd(before) + ' → ' + usd(before + change);
-  }
-  dialog.querySelector('form').onchange = preview;
-  preview();
 }
 
-const enc = new TextEncoder(),
-  dec = new TextDecoder(),
-  random = (n) => crypto.getRandomValues(new Uint8Array(n));
-
-async function derive(pass, salt) {
-  let base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, [
-    'deriveKey',
-  ]);
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  );
-}
-
-async function seal(v, d) {
-  let iv = random(12),
-    cipher = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv },
-      v.key,
-      enc.encode(JSON.stringify(d)),
-    );
-  return new Blob([new Uint8Array([67, 79, 86, 69, 48, 49]), v.salt, iv, cipher]);
-}
-
-async function unseal(buffer, pass) {
-  let bytes = new Uint8Array(buffer);
-  if (![67, 79, 86, 69, 48, 49].every((b, i) => bytes[i] === b))
-    throw Error('Choose a valid encrypted vault file.');
-  let salt = bytes.slice(6, 22),
-    iv = bytes.slice(22, 34),
-    key = await derive(pass, salt);
-  try {
-    let d = JSON.parse(
-      dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, bytes.slice(34))),
-    );
-    if (!Object.keys(blank()).every((k) => Array.isArray(d[k]))) throw Error();
-    return { d, key, salt };
-  } catch {
-    throw Error('The passphrase is incorrect or the file is damaged.');
-  }
-}
-
-async function writeVault(v, d) {
-  const headers = { 'Content-Type': 'application/octet-stream' };
-  if (v.tag) headers['If-Match'] = v.tag;
-  else headers['If-None-Match'] = '*';
-  const response = await api('vault', { method: 'POST', headers, body: await seal(v, d) });
-  v.tag = response.headers.get('ETag');
-}
-
-async function accessVault(pass, exists) {
-  if (exists) {
-    const response = await api('vault');
-    const { d, key, salt } = await unseal(await response.arrayBuffer(), pass);
-    return { d, v: { salt, key, tag: response.headers.get('ETag') } };
-  }
-  const salt = random(16);
-  const v = { salt, key: await derive(pass, salt) };
-  const d = blank();
-  await writeVault(v, d);
-  return { v, d };
-}
-
-function lock() {
-  dialog.innerHTML = '';
-  vault = null;
-  data = blank();
-  suggestions = [];
-  period = current;
-
+function lockScreen() {
+  unlocked = false;
+  revision++;
   dialog.close();
-  go('Overview');
-  toast('Vault locked');
+  dialog.innerHTML = '';
+  data = blank();
+  health = null;
+  suggestions = [];
+  query = acctFilter = catFilter = '';
+  page = 'Overview';
+  clearTimeout(toastTimer);
+  $('#toast').textContent = '';
+  startScreen();
 }
 
 function workspace() {
-  modal(
-    'Personal vault',
-    '<p>Your changes are saved to data/finance.vault.</p><div class="tools">' +
-      btn('Lock vault', 'lock', 'btn primary', 'lock') +
-      btn('Save backup', 'backup', 'btn', 'csv') +
-      '</div>',
-  );
+  modal('Dashboard access',
+    '<p>Lock the dashboard to require your password again.</p>' +
+    btn('Lock dashboard', 'lock', 'btn primary', 'lock'));
 }
 
-let lastActive = Date.now();
-for (let event of ['pointerdown', 'keydown', 'wheel'])
-  document.addEventListener(event, () => (lastActive = Date.now()), { passive: true });
-setInterval(() => {
-  if (!busy && vault && Date.now() - lastActive > 900000) lock();
-}, 10000);
-window.addEventListener('pagehide', () => {
-  if (vault) lock();
-});
+function canPoll() {
+  return location.protocol !== 'file:' && unlocked && !document.hidden && !busy && !dialog.open;
+}
+
+async function poll() {
+  if (!canPoll() || polling) return;
+  polling = true;
+  const before = revision;
+  try {
+    const status = await api('status');
+    if (!canPoll() || revision !== before) return;
+    const changed = status.data_version !== data.data_version;
+    const snapshot = changed ? await api('snapshot?reason=poll') : null;
+    if (!canPoll() || revision !== before) return;
+    const showHealth = page === 'Overview' && status.gmail && health?.data_version !== status.data_version;
+    health = status;
+    if (changed) applySnapshot(snapshot);
+    if (!changed && !showHealth) return;
+    const search = $('#search');
+    const focused = search && document.activeElement === search;
+    const selection = focused && [search.selectionStart, search.selectionEnd, search.selectionDirection];
+    render();
+    if (focused) {
+      $('#search').focus({ preventScroll: true });
+      $('#search').setSelectionRange(...selection);
+    }
+  } catch (error) {
+    if (error.name !== 'AbortError' && canPoll()) toast('Refresh failed. Retrying in 30 seconds.');
+  } finally {
+    polling = false;
+  }
+}
+
+setInterval(poll, 30000);
 
 document.addEventListener('click', async (e) => {
   let b = e.target.closest('[data-do]');
   if (!b || busy) return;
   let [a, k, key] = b.dataset.do.split(':');
-  if (['nav', 'filter', 'acct', 'open', 'create', 'lock', 'backup'].includes(a))
+  if (['nav', 'filter', 'acct'].includes(a))
     dialog.close();
   switch (a) {
     case 'close':
@@ -1677,11 +1495,19 @@ document.addEventListener('click', async (e) => {
     case 'confirm':
     case 'dismiss': {
       const { name, amount, cycle, due, detected } = suggestions[k];
-      await commit(d => {
-        if (a === 'dismiss') (d.dismissed ??= []).push(detected);
-        else d.bills.push({ id: id(), name, amount, cycle, due, detected });
-      });
-      done(a === 'dismiss' ? 'Dismissed' : 'Bill added');
+      busy = true;
+      let result;
+      try {
+        result = a === 'dismiss'
+          ? await write('dismissed', null, { detected })
+          : await write('bills', null, { name, amount, cycle, due, detected });
+      } catch (error) {
+        if (unlocked) toast(error.message);
+        return;
+      } finally {
+        busy = false;
+      }
+      done(result.refreshFailed ? 'Saved. Refresh pending.' : a === 'dismiss' ? 'Dismissed' : 'Bill added');
       break;
     }
     case 'edit':
@@ -1699,25 +1525,17 @@ document.addEventListener('click', async (e) => {
     case 'net':
       details();
       break;
-    case 'vault':
+    case 'workspace':
       workspace();
       break;
 
     case 'lock':
-      lock();
-      break;
-    case 'backup':
       busy = true;
       try {
-        const file = URL.createObjectURL(await seal(vault, data));
-        const link = document.createElement('a');
-        link.href = file;
-        link.download = 'Backup-' + today + '.vault';
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(file), 30000);
-        toast('Encrypted backup download requested');
-      } catch (err) {
-        if (err.name !== 'AbortError') toast(err.message);
+        await api('auth/lock', 'POST');
+        lockScreen();
+      } catch (error) {
+        toast(error.message);
       } finally {
         busy = false;
       }
