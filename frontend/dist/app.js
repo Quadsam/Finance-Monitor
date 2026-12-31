@@ -98,6 +98,8 @@ const categories = [
     'Health',
     'Travel',
     'Other',
+    'Uncategorized',
+    'Debt Settlement',
   ],
   colors = [
     '#008c7a',
@@ -110,6 +112,8 @@ const categories = [
     '#88a45d',
     '#dd91b4',
     '#b6bfce',
+    '#8793a8',
+    '#d26936',
   ];
 
 const blank = () => ({
@@ -138,7 +142,8 @@ let data = blank(),
 
 const endDate = () => (period === current ? today : shift(month(period, 1), -1)),
   entries = (m = period) => data.tx.filter((t) => t.date >= m && t.date < month(m, 1)),
-  isFlow = (t) => t.cat !== 'Transfer',
+  isPosted = (t) => t.status !== 'pending' && t.source !== 'gmail_alert',
+  isFlow = (t) => isPosted(t) && t.cat !== 'Transfer',
   income = (rows) =>
     sum(
       rows.filter((t) => isFlow(t) && t.amount > 0),
@@ -152,7 +157,7 @@ const endDate = () => (period === current ? today : shift(month(period, 1), -1))
   amt = (a, date = today) =>
     a.opening +
     sum(
-      data.tx.filter((t) => t.date <= date && (t.a === a.id || t.to === a.id)),
+      data.tx.filter((t) => isPosted(t) && t.date <= date && (t.a === a.id || t.to === a.id)),
       (t) => (t.a === a.id ? t.amount : -t.amount),
     );
 
@@ -680,6 +685,8 @@ function logo(n) {
 }
 
 function txRow(t) {
+  const badge = t.source === 'gmail_alert' ? 'Unmatched Gmail alert' :
+    t.status === 'pending' ? 'Pending' : '';
   let a = data.accounts.find((x) => x.id === t.a),
     dest = data.accounts.find((x) => x.id === t.to);
   return btn(
@@ -691,7 +698,9 @@ function txRow(t) {
       ' · ' +
       esc(a?.name) +
       (dest ? ' → ' + esc(dest.name) : '') +
-      '</small></div><div class="cat"><span class="pill">' +
+      '</small>' +
+      (badge ? '<span class="pill">' + badge + '</span>' : '') +
+      '</div><div class="cat"><span class="pill">' +
       esc(t.cat) +
       '</span></div><b class="right num ' +
       (t.amount > 0 ? 'up' : '') +
@@ -713,7 +722,7 @@ const merchant = (name) => name.toLowerCase()
 function detect(rows) {
   const groups = new Map();
   for (const t of rows) {
-    if (t.amount >= 0 || t.date > today || t.cat === 'Transfer' ||
+    if (!isPosted(t) || t.amount >= 0 || t.date > today || t.cat === 'Transfer' ||
         /\b(?:transfer|xfer|internal transfer|credit card payment|card payoff)\b/i.test(t.name)) continue;
     const key = merchant(t.name);
     if (!key) continue;
@@ -1110,6 +1119,7 @@ async function commit(fn) {
 
 function edit(k, key, after) {
   let x = (k === 'bills' && after) || data[k].find((t) => t.id === key) || {},
+    imported = x.source && x.source !== 'manual',
     s = '',
     title = (key ? 'Edit ' : 'Add ') + singular[k],
     name = field(k === 'tx' ? 'Merchant or description' : 'Name', 'name', x.name);
@@ -1182,10 +1192,10 @@ function edit(k, key, after) {
         } else item.through = null;
       }
       if (k === 'tx') {
-        if (f.kind === 'Expense' || (f.kind === 'Transfer' && (!x.source || x.amount < 0)))
+        if (f.kind === 'Expense' || (f.kind === 'Transfer' && (!imported || x.amount < 0)))
           item.amount *= -1;
         if (f.kind !== 'Expense') item.cat = f.kind;
-        if (f.kind === 'Transfer' && !x.source && (!f.to || f.to === f.a))
+        if (f.kind === 'Transfer' && !imported && (!f.to || f.to === f.a))
           throw Error('Choose a different destination account.');
         delete item.kind;
       }
@@ -1194,8 +1204,9 @@ function edit(k, key, after) {
         data[k].some((o) => o.id !== key && o.name.toLowerCase() === item.name.toLowerCase())
       )
         throw Error('An entry already exists for this name or category.');
-      if (x.source) {
-        if (x.a !== item.a)
+      if (k === 'tx' && x.status) item.status = x.status;
+      if (k === 'tx' && x.source) {
+        if (imported && x.a !== item.a)
           throw Error(
             'To change accounts, delete this imported entry and reimport it in the correct account.',
           );
@@ -1223,7 +1234,7 @@ function edit(k, key, after) {
       a = $('[name=a]');
     function cond() {
       $('#conditional').innerHTML =
-        kind.value === 'Transfer' && x.source
+        kind.value === 'Transfer' && imported
           ? '<p>This CSV row records only the ' +
             (x.amount > 0 ? 'incoming' : 'outgoing') +
             ' side. Import the other account separately.</p>'
@@ -1441,12 +1452,12 @@ function addRows(d, accountId, rows) {
 
 function reviewImport(accountId, out, duplicates, pending) {
   const account = data.accounts.find((x) => x.id === accountId);
-  const history = data.tx.filter((t) => t.a === accountId && t.source);
+  const history = data.tx.filter((t) => t.a === accountId && t.source && t.source !== 'manual');
   const cutoff = account.through || sorted(history)[0]?.date;
   const first = !cutoff;
   const known = new Set(
     data.tx
-      .filter((t) => t.a !== accountId && t.cat === 'Transfer')
+      .filter((t) => isPosted(t) && t.a !== accountId && t.cat === 'Transfer')
       .map((t) => t.date + '|' + t.amount),
   );
   const items = out
