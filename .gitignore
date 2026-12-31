@@ -180,10 +180,10 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 
-
-secrets/
 data/
+demo_data/
 digests/
+secrets/
 *.db
 *.db-journal
 *.csv
