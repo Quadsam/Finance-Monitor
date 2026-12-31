@@ -31,6 +31,7 @@ SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 CREDENTIALS_FILE = SECRETS_DIR / "credentials.json"
 TOKEN_FILE = SECRETS_DIR / "token.json"
 ACCOUNTS_MAP_FILE = SECRETS_DIR / "accounts.json"
+TAGS_FILE = SECRETS_DIR / "tags.json"
 
 DEBIT_HEADLINE_RE = re.compile(
     r"you made a debit card transaction of\s+\$?([\d,]+\.\d{2})\s+with\s+(.+)",
@@ -45,8 +46,25 @@ BELOW_LIMIT_RE = re.compile(
     re.IGNORECASE,
 )
 OVERDRAWN_RE = re.compile(r"\byour account is overdrawn\b", re.IGNORECASE)
+AVOID_OVERDRAFT_RE = re.compile(
+    r"\byou still have time to avoid overdraft fees\b",
+    re.IGNORECASE,
+)
+OVERDRAFT_BUFFER_RE = re.compile(
+    r"overdrawn by\s+\$?\s*([\d,]+(?:\.\d{2})?)\s+or less",
+    re.IGNORECASE,
+)
+OVERDRAFT_CUTOFF_RE = re.compile(
+    r"you have until\s+([^)\n]+?)\s+to make a deposit or transfer",
+    re.IGNORECASE,
+)
 REMINDER_30DAY_BADGE_RE = re.compile(r"\b30\s+day\s+reminder\b", re.IGNORECASE)
 REMINDER_30DAY_BODY_RE = re.compile(r"you connected .+ 30 days ago", re.IGNORECASE)
+OVERDRAFT_NOTICE_RE = re.compile(
+    r"review your new overdraft or declined transaction notice",
+    re.IGNORECASE,
+)
+PAST_DUE_BODY_RE = re.compile(r"\bbalance past due\b", re.IGNORECASE)
 
 ACCOUNT_LAST4_RE = re.compile(r"\([.\u2026\s]*([A-Za-z0-9]{4})\s*\)")
 SIGNED_AMOUNT_RE = re.compile(
@@ -99,6 +117,13 @@ DIRECT_DEPOSIT_HINT_RE = re.compile(
 
 DEPOSIT_MATCH_DAYS_BEFORE = 2
 DEPOSIT_MATCH_DAYS_AFTER = 3
+
+TRANSFER_HEADLINE_RE = re.compile(
+    r"you sent\s+\$?([\d,]+\.\d{2})\s+to\s+(.+)",
+    re.IGNORECASE,
+)
+TRANSFER_MATCH_DAYS_BEFORE = 2
+TRANSFER_MATCH_DAYS_AFTER = 7
 
 # Gmail API retry / pacing settings
 # Standard per-user quota is 6,000 units/min; messages.get(format="full") costs 60 units
@@ -193,6 +218,51 @@ def load_account_last4_map() -> dict[str, str]:
         for k, v in raw.items():
             mapping[str(k).strip().upper()] = str(v).strip()
     return mapping
+
+
+def load_tag_rules() -> dict[str, dict]:
+    """Load optional gitignored pattern -> {category, tags} rules from secrets/tags.json."""
+    if not TAGS_FILE.exists():
+        return {}
+    raw = json.loads(TAGS_FILE.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{TAGS_FILE} must contain a JSON object.")
+
+    rules: dict[str, dict] = {}
+    for pattern, spec in raw.items():
+        pat = str(pattern).strip().upper()
+        if not pat or not isinstance(spec, dict):
+            continue
+        category = spec.get("category")
+        if category is not None:
+            category = str(category).strip() or None
+        tags_raw = spec.get("tags")
+        if tags_raw is None and spec.get("tag") is not None:
+            tags_raw = [spec["tag"]]
+        tags: list[str] = []
+        if isinstance(tags_raw, list):
+            for t in tags_raw:
+                cleaned = str(t).strip()
+                if cleaned and cleaned not in tags:
+                    tags.append(cleaned)
+        rules[pat] = {"category": category, "tags": tags}
+    return rules
+
+
+def match_tag_rules(text: str, tag_rules: dict[str, dict]) -> tuple[str | None, list[str]]:
+    if not text or not tag_rules:
+        return None, []
+    upper = text.upper()
+    matched_category: str | None = None
+    matched_tags: list[str] = []
+    for pattern, rule in tag_rules.items():
+        if pattern in upper:
+            if matched_category is None and rule.get("category"):
+                matched_category = rule["category"]
+            for tag in rule.get("tags", []):
+                if tag not in matched_tags:
+                    matched_tags.append(tag)
+    return matched_category, matched_tags
 
 
 def get_gmail_service():
@@ -456,6 +526,7 @@ def parse_chase_email(
     html_body: str,
     plain_body: str,
     received_at: str,
+    tag_rules: dict[str, dict] | None = None,
 ) -> tuple[str, dict | None, dict]:
     """Return (email_kind, payload_or_None, structural_summary)."""
     fields: dict[str, str] = {}
@@ -477,6 +548,7 @@ def parse_chase_email(
         ]
 
     full_text = "\n".join(lines)
+    subj_low = subject.strip().lower()
     summary = {
         "field_keys": sorted(fields.keys()),
         "headline_preview": lines[0][:80] if lines else "",
@@ -486,8 +558,20 @@ def parse_chase_email(
     # 1. Informational 30-day data-sharing reminder
     if (
         REMINDER_30DAY_BADGE_RE.search(full_text) and REMINDER_30DAY_BODY_RE.search(full_text)
-    ) or subject.strip().lower().startswith("reminder: your data is being shared with"):
+    ) or subj_low.startswith("reminder: your data is being shared with"):
         return "ignored", {"reason": "30-day data-sharing reminder"}, summary
+
+    # 1b. Informational overdraft or declined transaction notice
+    if OVERDRAFT_NOTICE_RE.search(full_text) or subj_low.startswith(
+        "you have a new notice on an overdraft or a declined transaction"
+    ):
+        return "ignored", {"reason": "overdraft/declined notice"}, summary
+
+    # 1c. Informational credit-report past-due balance alert
+    if subj_low == "you have a past-due balance" and (
+        PAST_DUE_BODY_RE.search(full_text) or "credit report" in full_text.lower()
+    ):
+        return "ignored", {"reason": "credit-report past-due alert"}, summary
 
     # 2. Instant debit card transaction alert
     headline_match = DEBIT_HEADLINE_RE.search(full_text)
@@ -587,6 +671,61 @@ def parse_chase_email(
             summary,
         )
 
+    # 2c. Transfer alert (outflow; external ACH/service or internal transfer)
+    transfer_match = TRANSFER_HEADLINE_RE.search(full_text)
+    if transfer_match and (
+        "recipient" in fields or "sent on" in fields or "amount" in fields
+    ):
+        headline_amount_cents = signed_amount_str_to_cents(transfer_match.group(1))
+        headline_recipient = re.sub(r"\s+", " ", transfer_match.group(2)).strip()
+
+        table_amount_raw = fields.get("amount")
+        table_amount_cents = (
+            signed_amount_str_to_cents(table_amount_raw) if table_amount_raw else None
+        )
+
+        if headline_amount_cents is None and table_amount_cents is None:
+            return "unparsed", None, summary
+        if (
+            headline_amount_cents is not None
+            and table_amount_cents is not None
+            and abs(headline_amount_cents) != abs(table_amount_cents)
+        ):
+            summary["error"] = "headline and table amounts disagreed"
+            return "unparsed", None, summary
+
+        abs_amount_cents = (
+            abs(table_amount_cents)
+            if table_amount_cents is not None
+            else abs(headline_amount_cents)
+        )
+        recipient = re.sub(
+            r"\s+", " ", fields.get("recipient") or headline_recipient
+        ).strip()
+
+        sent_on_raw = fields.get("sent on", "")
+        alert_date, sent_ts, sent_on_norm = (
+            parse_made_on(sent_on_raw) if sent_on_raw else (None, None, None)
+        )
+        if not alert_date:
+            alert_date = received_at[:10]
+
+        account_last4 = extract_account_last4(fields.get("account ending in", ""))
+        suggested_category, tags = match_tag_rules(recipient, tag_rules or {})
+        transfer_payload = {
+            "tx_kind": "transfer_out",
+            "account_last4": account_last4,
+            "alert_date": alert_date,
+            "sent_at": sent_ts,
+            "sent_on_raw": sent_on_norm or sent_on_raw,
+            "description": recipient,
+            "amount_cents": -abs_amount_cents,
+        }
+        if suggested_category:
+            transfer_payload["suggested_category"] = suggested_category
+        if tags:
+            transfer_payload["tags"] = tags
+        return "transaction_alert", transfer_payload, summary
 
     # 3. Daily summary (EOD balance + withdrawals/deposits breakdowns)
     daily_match = DAILY_SUMMARY_RE.search(full_text)
@@ -666,6 +805,49 @@ def parse_chase_email(
             summary,
         )
 
+    # 5b. Avoid overdraft fees update (Chase Overdraft Assist)
+    if AVOID_OVERDRAFT_RE.search(full_text) and "available balance" in fields:
+        avail_cents = signed_amount_str_to_cents(fields["available balance"])
+        if avail_cents is None:
+            return "unparsed", None, summary
+
+        as_of_raw = fields.get("as of", "")
+        _, iso_ts, as_of_norm = (
+            parse_made_on(as_of_raw) if as_of_raw else (None, None, None)
+        )
+        as_of = iso_ts or received_at
+
+        buffer_cents = None
+        buf_match = OVERDRAFT_BUFFER_RE.search(full_text)
+        if buf_match:
+            try:
+                dec = Decimal(buf_match.group(1).replace(",", ""))
+                buffer_cents = int((dec * 100).to_integral_value(rounding=ROUND_HALF_UP))
+            except InvalidOperation:
+                buffer_cents = None
+
+        cutoff_match = OVERDRAFT_CUTOFF_RE.search(full_text)
+        deposit_cutoff = (
+            re.sub(r"\s+", " ", cutoff_match.group(1)).strip()
+            if cutoff_match
+            else None
+        )
+
+        avail_payload = {
+            "alert_kind": "available_balance",
+            "alert_subtype": "avoid_overdraft_fee",
+            "account_last4": extract_account_last4(fields.get("account ending in", "")),
+            "as_of": as_of,
+            "as_of_raw": as_of_norm or as_of_raw,
+            "available_balance_cents": avail_cents,
+            "is_overdrawn": avail_cents < 0,
+        }
+        if buffer_cents is not None:
+            avail_payload["overdraft_assist_buffer_cents"] = buffer_cents
+        if deposit_cutoff:
+            avail_payload["deposit_cutoff"] = deposit_cutoff
+        return "available_balance", avail_payload, summary
+
     return "unparsed", None, summary
 
 
@@ -741,43 +923,50 @@ def find_best_csv_candidate(
     status: str,
     claimed_pending_ids: set[int],
     tx_kind: str = "debit_card",
+    internal_only: bool = False,
 ):
     alert_dt = date.fromisoformat(alert_date_str)
     if tx_kind == "direct_deposit":
         start_date = (alert_dt - timedelta(days=DEPOSIT_MATCH_DAYS_BEFORE)).isoformat()
         end_date = (alert_dt + timedelta(days=DEPOSIT_MATCH_DAYS_AFTER)).isoformat()
+    elif tx_kind == "transfer_out":
+        start_date = (alert_dt - timedelta(days=TRANSFER_MATCH_DAYS_BEFORE)).isoformat()
+        end_date = (alert_dt + timedelta(days=TRANSFER_MATCH_DAYS_AFTER)).isoformat()
     else:
         start_date = (alert_dt - timedelta(days=ALERT_MATCH_DAYS_BEFORE)).isoformat()
         end_date = (alert_dt + timedelta(days=ALERT_MATCH_DAYS_AFTER)).isoformat()
 
+    internal_flag = 1 if internal_only else 0
     if status == "posted":
         rows = conn.execute(
             """
-            SELECT id, posting_date, details, description, amount_cents, tx_type, category, notes
+            SELECT id, posting_date, details, description, amount_cents, tx_type,
+                   is_internal_transfer, category, notes
             FROM transactions
             WHERE account_id = ?
               AND source = 'csv_import'
               AND status = 'posted'
               AND amount_cents = ?
-              AND is_internal_transfer = 0
+              AND is_internal_transfer = ?
               AND matched_email_id IS NULL
               AND posting_date BETWEEN ? AND ?
             """,
-            (account_id, amount_cents, start_date, end_date),
+            (account_id, amount_cents, internal_flag, start_date, end_date),
         ).fetchall()
     else:
         rows = conn.execute(
             """
-            SELECT id, posting_date, details, description, amount_cents, tx_type, category, notes
+            SELECT id, posting_date, details, description, amount_cents, tx_type,
+                   is_internal_transfer, category, notes
             FROM transactions
             WHERE account_id = ?
               AND source = 'csv_import'
               AND status = 'pending'
               AND amount_cents = ?
-              AND is_internal_transfer = 0
+              AND is_internal_transfer = ?
               AND posting_date BETWEEN ? AND ?
             """,
-            (account_id, amount_cents, start_date, end_date),
+            (account_id, amount_cents, internal_flag, start_date, end_date),
         ).fetchall()
 
     best = None
@@ -815,6 +1004,7 @@ def reconcile_single_alert(
     claimed_pending_ids: set[int],
     last4_map: dict[str, str],
     dry_run: bool,
+    tag_rules: dict[str, dict] | None = None,
 ) -> str:
     tx_kind = alert.get("tx_kind", "debit_card")
     account_id, account_label = resolve_account_id(
@@ -825,6 +1015,23 @@ def reconcile_single_alert(
     )
     if account_id is None:
         return f"account unresolved ({account_label})"
+
+    suggested_category, matched_tags = match_tag_rules(
+        alert.get("description", ""), tag_rules or {}
+    )
+    if not matched_tags and alert.get("tags"):
+        matched_tags = list(alert["tags"])
+    if suggested_category is None and alert.get("suggested_category"):
+        suggested_category = alert["suggested_category"]
+
+    tag_suffix = ""
+    if suggested_category or matched_tags:
+        parts = []
+        if suggested_category:
+            parts.append(f"cat={suggested_category}")
+        if matched_tags:
+            parts.append(f"tags={','.join(matched_tags)}")
+        tag_suffix = f" [{' '.join(parts)}]"
 
     current_tx = None
     if current_linked_tx_id is not None:
@@ -845,11 +1052,31 @@ def reconcile_single_alert(
         claimed_pending_ids,
         tx_kind=tx_kind,
     )
+    if posted_match is None and tx_kind == "transfer_out":
+        # Fallback for Chase-to-Chase moves if Chase ever sends a Transfer alert for them
+        posted_match = find_best_csv_candidate(
+            conn,
+            account_id,
+            alert["alert_date"],
+            alert["amount_cents"],
+            alert["description"],
+            "posted",
+            claimed_pending_ids,
+            tx_kind=tx_kind,
+            internal_only=True,
+        )
+
     if posted_match:
         row, score = posted_match
+        is_internal = bool(row["is_internal_transfer"])
+        apply_category = None if is_internal else suggested_category
         if not dry_run:
             if current_tx and current_tx["source"] == "gmail_alert":
-                new_cat = row["category"] if row["category"] is not None else current_tx["category"]
+                new_cat = (
+                    row["category"]
+                    if row["category"] is not None
+                    else (current_tx["category"] if current_tx["category"] is not None else apply_category)
+                )
                 new_notes = row["notes"] if row["notes"] is not None else current_tx["notes"]
                 conn.execute(
                     """
@@ -865,17 +1092,19 @@ def reconcile_single_alert(
                 )
                 conn.execute("DELETE FROM transactions WHERE id = ?", (current_tx["id"],))
             else:
+                new_cat = row["category"] if row["category"] is not None else apply_category
                 conn.execute(
-                    "UPDATE transactions SET matched_email_id = ? WHERE id = ?",
-                    (message_id, row["id"]),
+                    "UPDATE transactions SET matched_email_id = ?, category = ? WHERE id = ?",
+                    (message_id, new_cat, row["id"]),
                 )
                 conn.execute(
                     "UPDATE processed_emails SET linked_transaction_id = ? WHERE message_id = ?",
                     (row["id"], message_id),
                 )
+        extra = " | internal transfer" if is_internal else tag_suffix
         return (
             f"matched posted CSV tx #{row['id']} "
-            f"({row['posting_date']} | {row['description']} | score={score:.2f})"
+            f"({row['posting_date']} | {row['description']} | score={score:.2f}){extra}"
         )
 
     pending_match = find_best_csv_candidate(
@@ -888,6 +1117,19 @@ def reconcile_single_alert(
         claimed_pending_ids,
         tx_kind=tx_kind,
     )
+    if pending_match is None and tx_kind == "transfer_out":
+        pending_match = find_best_csv_candidate(
+            conn,
+            account_id,
+            alert["alert_date"],
+            alert["amount_cents"],
+            alert["description"],
+            "pending",
+            claimed_pending_ids,
+            tx_kind=tx_kind,
+            internal_only=True,
+        )
+
     if pending_match:
         row, score = pending_match
         claimed_pending_ids.add(row["id"])
@@ -904,10 +1146,11 @@ def reconcile_single_alert(
                     f"present ({row['posting_date']} | score={score:.2f})"
                 )
             return f"kept annotated gmail_alert tx #{current_tx['id']} alongside pending CSV tx #{row['id']}"
+        extra = " | internal transfer" if row["is_internal_transfer"] else tag_suffix
         return (
             f"matched pending CSV tx #{row['id']} "
             f"({row['posting_date']} | {row['description']} | score={score:.2f}; "
-            "link deferred until posted)"
+            f"link deferred until posted){extra}"
         )
 
     if current_tx and current_tx["source"] == "gmail_alert":
@@ -922,8 +1165,8 @@ def reconcile_single_alert(
             INSERT OR IGNORE INTO transactions (
                 account_id, posting_date, details, description,
                 amount_cents, tx_type, balance_cents, check_or_slip,
-                is_internal_transfer, source, status, import_hash, matched_email_id
-            ) VALUES (?, ?, ?, ?, ?, 'GMAIL_ALERT', NULL, NULL, 0, 'gmail_alert', ?, ?, ?)
+                category, is_internal_transfer, source, status, import_hash, matched_email_id
+            ) VALUES (?, ?, ?, ?, ?, 'GMAIL_ALERT', NULL, NULL, ?, 0, 'gmail_alert', ?, ?, ?)
             """,
             (
                 account_id,
@@ -931,6 +1174,7 @@ def reconcile_single_alert(
                 tx_details,
                 alert["description"],
                 alert["amount_cents"],
+                suggested_category,
                 tx_status,
                 compute_alert_hash(message_id),
                 message_id,
@@ -947,9 +1191,12 @@ def reconcile_single_alert(
             "UPDATE processed_emails SET linked_transaction_id = ? WHERE message_id = ?",
             (tx_id, message_id),
         )
-        return f"inserted {tx_status} gmail_alert tx #{tx_id} ({account_label})"
+        return f"inserted {tx_status} gmail_alert tx #{tx_id} ({account_label}){tag_suffix}"
 
-    return f"would insert {tx_status} gmail_alert tx ({account_label} | {alert['alert_date']} | {format_cents(alert['amount_cents'])})"
+    return (
+        f"would insert {tx_status} gmail_alert tx "
+        f"({account_label} | {alert['alert_date']} | {format_cents(alert['amount_cents'])}){tag_suffix}"
+    )
 
 
 def record_balance_snapshot(
@@ -1187,6 +1434,7 @@ def main() -> None:
 
     init_db()
     last4_map = load_account_last4_map()
+    tag_rules = load_tag_rules()
     service = get_gmail_service()
 
     query = f"label:{GMAIL_LABEL} from:{CHASE_ALERT_SENDER}"
@@ -1252,23 +1500,26 @@ def main() -> None:
 
             html_body, plain_body = extract_body_parts(payload)
             email_kind, parsed_payload, summary = parse_chase_email(
-                subject, html_body, plain_body, received_at
+                subject, html_body, plain_body, received_at, tag_rules=tag_rules
             )
 
             if email_kind == "ignored":
                 counts["ignored"] += 1
                 reason = parsed_payload["reason"] if parsed_payload else "ignored"
+                reason_json = json.dumps(parsed_payload, separators=(",", ":")) if parsed_payload else None
                 print(f"[IGNORED-INFO] {received_at} | {subject} ({reason})")
                 if not args.dry_run:
                     conn.execute(
                         """
-                        INSERT INTO processed_emails (message_id, received_at, sender, subject, email_kind)
-                        VALUES (?, ?, ?, ?, 'ignored')
+                        INSERT INTO processed_emails (
+                            message_id, received_at, sender, subject, email_kind, alert_payload_json
+                        ) VALUES (?, ?, ?, ?, 'ignored', ?)
                         ON CONFLICT(message_id) DO UPDATE SET
                             email_kind = 'ignored',
+                            alert_payload_json = excluded.alert_payload_json,
                             processed_at = datetime('now')
                         """,
-                        (msg_id, received_at, sender_raw, subject),
+                        (msg_id, received_at, sender_raw, subject, reason_json),
                     )
                     conn.commit()
                 continue
@@ -1310,7 +1561,14 @@ def main() -> None:
                 conn.commit()
             elif email_kind == "transaction_alert":
                 outcome = reconcile_single_alert(
-                    conn, msg_id, parsed_payload, None, claimed_pending_ids, last4_map, dry_run=True
+                    conn,
+                    msg_id,
+                    parsed_payload,
+                    None,
+                    claimed_pending_ids,
+                    last4_map,
+                    dry_run=True,
+                    tag_rules=tag_rules,
                 )
                 print(
                     f"[ALERT] {parsed_payload['alert_date']} | "
@@ -1335,9 +1593,17 @@ def main() -> None:
                     conn, msg_id, email_kind, parsed_payload, last4_map, dry_run=True
                 )
                 snap_counts[status] += 1
+                extra_bits = []
+                if parsed_payload.get("overdraft_assist_buffer_cents") is not None:
+                    extra_bits.append(
+                        f"buffer={format_cents(parsed_payload['overdraft_assist_buffer_cents'])}"
+                    )
+                if parsed_payload.get("deposit_cutoff"):
+                    extra_bits.append(f"cutoff={parsed_payload['deposit_cutoff']}")
+                extra_str = f" ({', '.join(extra_bits)})" if extra_bits else ""
                 print(
                     f"[AVAIL:{parsed_payload['alert_subtype']}] {parsed_payload['as_of']} | "
-                    f"{format_cents(parsed_payload['available_balance_cents'])} -> {detail}"
+                    f"{format_cents(parsed_payload['available_balance_cents'])}{extra_str} -> {detail}"
                 )
 
         if not args.dry_run:
@@ -1366,6 +1632,7 @@ def main() -> None:
                     claimed_pending_ids,
                     last4_map,
                     dry_run=False,
+                    tag_rules=tag_rules,
                 )
                 print(
                     f"[RECONCILE] {alert['alert_date']} | {format_cents(alert['amount_cents'])} | "
