@@ -195,5 +195,5 @@ NOTES.md
 
 *.vault
 *.hc
-*.dv-wal
+*.db-wal
 *.db-shm
