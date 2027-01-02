@@ -139,6 +139,7 @@ let data = blank(),
   catFilter = '',
   acctFilter = '',
   limit = 60,
+  localVault = false,
   unlocked = false,
   polling = false,
   revision = 0,
@@ -224,6 +225,21 @@ async function api(route, method = 'GET', payload) {
     lockScreen();
     throw new DOMException('Dashboard locked', 'AbortError');
   }
+  if (route === 'auth' && response.status === 404) {
+    const status = await api('status');
+    if (typeof status.exists !== 'boolean') throw Error('Unsupported server.');
+    if (!localVault) {
+      await new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = '/dist/vault.js';
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.append(script);
+      });
+      localVault = true;
+    }
+    return { configured: status.exists, unlocked: false };
+  }
   const result = await response.json();
   if (!response.ok) throw Error(result.error || 'Request failed.');
   return result;
@@ -251,18 +267,22 @@ async function startScreen() {
     '<section class="start-screen"><div class="card start-card" id="login">Checking login…</div></section>';
   const panel = $('#login');
   if (location.protocol === 'file:') {
-    panel.textContent = 'Open the dashboard through the local server.';
+    panel.textContent = 'Run Start.cmd on Windows or python3 -I -B localhost.py on Linux, then open the address it prints.';
     return;
   }
   try {
     const auth = await api('auth');
     if (!panel.isConnected) return;
+    if (typeof auth.configured !== 'boolean' || typeof auth.unlocked !== 'boolean') throw Error('Unsupported server.');
     if (auth.unlocked) return await openDashboard();
     const exists = auth.configured;
+    const setup = localVault
+      ? 'Use at least 12 characters. This password encrypts your local vault. There is no password recovery.'
+      : 'Use at least 12 characters. This password protects access to the dashboard.';
     panel.innerHTML = `
  <span class="bubble">${ic('lock', 22)}</span>
  <h1>${exists ? 'Welcome back' : 'Create a password'}</h1>
- <p>${exists ? 'Unlock your local dashboard.' : 'Use at least 12 characters. This password protects access to the dashboard.'}</p>
+ <p>${exists ? 'Unlock your local dashboard.' : setup}</p>
  <form autocomplete="off">
  <label>Password<input name="pass" required type="password" minlength="12" autocomplete="${exists ? 'current-password' : 'new-password'}"></label>
  ${exists ? '' : '<label>Confirm password<input name="check" required type="password" minlength="12" autocomplete="new-password"></label>'}
@@ -279,6 +299,17 @@ async function startScreen() {
         const f = new FormData(form);
         const pass = f.get('pass');
         if (!exists && pass !== f.get('check')) throw Error('Passwords do not match.');
+        if (localVault) {
+          const result = await accessVault(pass, exists);
+          if (!panel.isConnected) return;
+          vault = result.v;
+          applySnapshot(result.d);
+          lastActive = Date.now();
+          unlocked = true;
+          period = current;
+          go(data.accounts.length ? 'Overview' : 'Accounts');
+          return;
+        }
         await api(exists ? 'auth/unlock' : 'auth/setup', 'POST', { password: pass });
         if (panel.isConnected) await openDashboard();
       } catch (error) {
@@ -1094,6 +1125,10 @@ function collection() {
 }
 
 function settings() {
+  if (localVault) return '<div class="card single"><h2>Personal vault</h2>' +
+    '<p>Your encrypted records are saved in data/finance.vault.</p>' +
+    btn('Lock dashboard', 'lock', 'btn primary', 'lock') +
+    btn('Save backup', 'backup', 'btn', 'csv') + '</div>';
   return '<div class="card single"><h2>Dashboard access</h2>' +
     '<p>The server locks the dashboard after inactivity. Your password controls access to the web interface.</p>' +
     btn('Lock dashboard', 'lock', 'btn primary', 'lock') +
@@ -1189,6 +1224,7 @@ const select = (label, name, arr, v) =>
 const pair = (a, b) => '<div class="pair">' + a + b + '</div>';
 
 async function write(resource, key, payload) {
+  if (localVault) return writeLocal(resource, key, payload);
   const route = key ? resource + '/' + encodeURIComponent(key) : resource;
   const method = payload === undefined ? 'DELETE' : key ? 'PATCH' : 'POST';
   const result = await api(route, method, payload);
@@ -1282,7 +1318,10 @@ function edit(k, key, after) {
         if (data.bills.some(b => b.id !== key && merchant(b.name) === merchant(item.name)))
           throw Error('A bill already exists for this merchant.');
       }
-      if (k === 'accounts' && key && item.opening === amt(x)) delete item.opening;
+      if (k === 'accounts' && key) {
+        if (localVault) item.opening += x.opening - amt(x);
+        else if (item.opening === amt(x)) delete item.opening;
+      }
       if (k === 'tx') {
         if (f.kind === 'Expense' || (f.kind === 'Transfer' && (!imported || x.amount < 0)))
           item.amount *= -1;
@@ -1302,7 +1341,7 @@ function edit(k, key, after) {
           throw Error(
             'To change accounts, delete this imported entry and reimport it in the correct account.',
           );
-        delete item.a;
+        if (!localVault) delete item.a;
       }
       if (k === 'tx' && key && x.to && f.kind !== 'Transfer') item.to = null;
       const result = await write(k, key, item);
@@ -1416,6 +1455,7 @@ function details() {
 }
 
 function importCSV() {
+  if (localVault) return importVaultCSV();
   if (!data.accounts.length) return edit('accounts', null, 'csv');
   modal(
     'Import CSV',
@@ -1455,11 +1495,12 @@ function lockScreen() {
 function workspace() {
   modal('Dashboard access',
     '<p>Lock the dashboard to require your password again.</p>' +
+    (localVault ? btn('Save backup', 'backup', 'btn', 'csv') : '') +
     btn('Lock dashboard', 'lock', 'btn primary', 'lock'));
 }
 
 function canPoll() {
-  return location.protocol !== 'file:' && unlocked && !document.hidden && !busy && !dialog.open;
+  return !localVault && location.protocol !== 'file:' && unlocked && !document.hidden && !busy && !dialog.open;
 }
 
 async function poll() {
@@ -1598,11 +1639,21 @@ document.addEventListener('click', async (e) => {
       workspace();
       break;
 
+    case 'backup':
+      try {
+        if (localVault) await backupVault();
+      } catch (error) {
+        toast(error.message);
+      }
+      break;
     case 'lock':
       busy = true;
       try {
-        await api('auth/lock', 'POST');
-        lockScreen();
+        if (localVault) lock();
+        else {
+          await api('auth/lock', 'POST');
+          lockScreen();
+        }
       } catch (error) {
         toast(error.message);
       } finally {
