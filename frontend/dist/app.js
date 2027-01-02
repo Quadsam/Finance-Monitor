@@ -240,7 +240,13 @@ async function api(route, method = 'GET', payload) {
     }
     return { configured: status.exists, unlocked: false };
   }
-  const result = await response.json();
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw Error(response.ok ? 'Invalid server response.' : 'Request failed (' + response.status + ').');
+  }
+  if (!result || typeof result !== 'object') throw Error('Invalid server response.');
   if (!response.ok) throw Error(result.error || 'Request failed.');
   return result;
 }
@@ -996,8 +1002,8 @@ function debtView() {
     '<div class="card"><h2>' + esc(program.provider_name) + '</h2>' +
     detailRow('Escrow balance', money(program.escrow_balance_cents)) +
     detailRow('Monthly draft', money(program.monthly_draft_cents)) +
-    detailRow('Draft day', esc(program.draft_day)) +
-    detailRow('Settlement fee', esc(program.settlement_fee_bps / 100) + '%') + '</div>'
+    detailRow('Draft day', esc(program.draft_day ?? 'Not set')) +
+    detailRow('Settlement fee', program.settlement_fee_bps == null ? 'Not set' : esc(program.settlement_fee_bps / 100) + '%') + '</div>'
   );
   const debts = data.debts.map(debt =>
     '<div class="card"><div class="between"><h2>' + esc(debt.creditor_name) +
@@ -1269,7 +1275,7 @@ function edit(k, key, after) {
           'date',
           x.date || endDate(),
           'date',
-          'min="1900-01-01" max="' + today + '"',
+          'min="1900-01-01" max="' + (x.date > today ? x.date : today) + '"',
         ),
       ) +
       select('Account', 'a', accts(), x.a) +
