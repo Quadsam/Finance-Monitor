@@ -2,9 +2,9 @@
 
 Specification for the `127.0.0.1`-only HTTP API served by `frontend/localhost.py` and consumed by `frontend/dist/app.js`.
 
-- **Status:** Draft contract — transitioning `frontend/localhost.py` from `finance.vault` blob endpoints to direct SQLite (`finance.db`) endpoints.
-- **Single source of truth:** `finance.db` (located under `config.DATA_DIR` / `FINANCE_DATA_DIR`). CLI scripts (`import_chase_csv.py`, `ingest_gmail.py`, `status.py`) and the local web server operate on the same SQLite database.
-- **Tracked frontend files:** `frontend/dist/` holds hand-written source files (`app.js`, `style.css`, and fonts), not build output, and remains tracked in Git.
+- **Status:** Frontend contract implemented on `main` (`frontend/dist/app.js` with legacy `vault.js` fallback). Backend SQLite schema (`db.py`), status builder (`status.py --json`), and demo seeder (`seed_demo.py`) are on `main`; the multi-bank CSV dispatcher (`import_chase_csv.py` refactor + `csv_import.py`) is pending PR review; wiring `frontend/localhost.py` to `finance.db` is the next implementation step.
+- **Single source of truth:** `finance.db` (located under `config.DATA_DIR` / `FINANCE_DATA_DIR`). CLI scripts (`import_chase_csv.py`, pending `csv_import.py`, `ingest_gmail.py`, `status.py`) and the local web server operate on the same SQLite database.
+- **Tracked frontend files:** `frontend/dist/` holds hand-written source files (`app.js`, `vault.js`, `style.css`, and fonts), not build output, and remains tracked in Git.
 
 ---
 
@@ -12,9 +12,9 @@ Specification for the `127.0.0.1`-only HTTP API served by `frontend/localhost.py
 
 ### Process & Binding
 - Binds strictly to `127.0.0.1` on an ephemeral port (`0`), single-user local process.
-- Launched via `frontend/Start.cmd` (`py -3 -I -B localhost.py` / `python -I -B localhost.py` on Windows; `python3 -I -B localhost.py` on Linux). Because `-I` strips the script directory and ignores `PYTHONPATH`, `localhost.py` explicitly inserts the repository root (`ROOT.parent`) onto `sys.path` before importing `config`, `db`, `status`, or `import_chase_csv`.
-- Route matching uses `urllib.parse.urlparse(self.path).path` so query parameters do not break routing.
-- `server.lock` lives inside `config.DATA_DIR` (instead of `frontend/data/`) so `FINANCE_DATA_DIR` covers both CLI tools and the dashboard server.
+- Launched via `frontend/Start.cmd` (`py -3 -I -B localhost.py` / `python -I -B localhost.py` on Windows; `python3 -I -B localhost.py` on Linux). Because `-I` strips the script directory and ignores `PYTHONPATH`, `localhost.py` must insert the repository root (`ROOT.parent`) onto `sys.path` before importing `config`, `db`, `status`, or `csv_import`.
+- Route matching uses `urllib.parse.urlparse(self.path).path` so query parameters (e.g., `?reason=poll`) do not break routing.
+- `server.lock` moves into `config.DATA_DIR` (instead of `frontend/data/`) so `FINANCE_DATA_DIR` covers both CLI tools and the dashboard server.
 
 ### Required Request Headers (all `/api/*` routes)
 | Header | Requirement |
@@ -25,10 +25,12 @@ Specification for the `127.0.0.1`-only HTTP API served by `frontend/localhost.py
 | `Origin` | Must equal `http://127.0.0.1:<port>` on all state-changing methods (`POST`, `PATCH`, `DELETE`). |
 | `Content-Type` | `application/json` on requests with a JSON body. |
 
-Static asset routes (`GET /`, `/dist/app.js`, `/dist/style.css`, `/dist/400Regular.ttf`, `/dist/700Bold.ttf`) check `Host` only and retain the existing strict response headers (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, and strict `Content-Security-Policy` with `connect-src 'self'`).
+Static asset routes (`GET /`, `/dist/app.js`, `/dist/vault.js`, `/dist/style.css`, `/dist/400Regular.ttf`, `/dist/700Bold.ttf`) check `Host` only and retain the existing strict response headers (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`, and strict `Content-Security-Policy` with `connect-src 'self'`).
+
+- **Legacy server fallback:** When `GET /api/auth` returns `404`, `frontend/dist/app.js` probes `GET /api/status` for `{ "exists": boolean }` and dynamically loads `/dist/vault.js` to stay compatible with the pre-SQLite `finance.vault` server until retired.
 
 ### Encryption vs. Dashboard Lock Boundary
-- **At-rest encryption:** Handled outside Python by a **VeraCrypt encrypted file container** (single `.hc` file, formatted `exFAT` for Windows/Linux portability) mounted and referenced via `FINANCE_DATA_DIR`. This encrypts `finance.db`, imported CSVs, and future digests together while keeping standard `sqlite3` tooling intact. Developing against `seed_demo.py` does not require VeraCrypt.
+- **At-rest encryption:** Handled outside Python by a **VeraCrypt encrypted file container** (single `.hc` file, e.g., 50–250 MB, formatted `exFAT` for Windows/Linux portability — no spare drive or dedicated partition required) mounted and referenced via `FINANCE_DATA_DIR`. This encrypts `finance.db`, imported CSVs, and future digests together while keeping standard `sqlite3` tooling intact. Developing against `seed_demo.py` does not require VeraCrypt.
 - **Dashboard login screen:** `localhost.py` stores a salted password hash (`hashlib.scrypt` or `pbkdf2_hmac`) in `secrets/dashboard_auth.json` (gitignored, never exposed over HTTP). This gates browser access to the UI while the container is mounted; it does **not** encrypt `finance.db` on disk.
 
 ### Standard Error Shape & Status Codes
@@ -45,7 +47,7 @@ Errors return JSON:
 | --- | --- |
 | `200 OK` | Request succeeded (reads, updates, deletes, lock/unlock, CSV import). |
 | `201 Created` | Resource created via `POST` (or initial password configured). |
-| `400 Bad Request` | Malformed JSON, missing required field, invalid format, or disallowed edit (e.g., changing `a` on an imported row). |
+| `400 Bad Request` | Malformed JSON, missing required field, invalid format, unrecognized CSV headers, sub-cent CSV amounts, or disallowed edit (e.g., changing `a` on an imported row). |
 | `401 Unauthorized` | Dashboard is locked (any non-`/api/auth*` endpoint) or wrong password on unlock. |
 | `403 Forbidden` | Failed `Host`, `Sec-Fetch-Site`, `Origin`, or `X-Session-Token` verification. |
 | `404 Not Found` | Unknown endpoint or record ID. |
@@ -62,14 +64,14 @@ Errors return JSON:
 - **Money:** Exact integer cents everywhere.
   - Transactions: negative = outflow (`-14915` = `-$149.15`), positive = inflow (`25000` = `+$250.00`).
   - `budgets.target`, `bills.amount`, `goals.target`, and `goals.amount`: positive/non-negative magnitudes (`goals.amount` allows `0`).
-- **Percentages / rates:** Integer basis points (`*_bps`, e.g., `1500` = `15.00%`).
+- **Percentages / rates:** Integer basis points (`*_bps`, e.g., `2500` = `25.00%`).
 - **Dates & timestamps:**
   - Transaction dates, bill due dates, `csv_import` / `email_eod` balance snapshots, and `retirement_snapshots.as_of_date`: ISO `YYYY-MM-DD`.
   - Intraday available-balance alerts (`email_available`) and email metadata (`received_at`, `generated_at`): ISO 8601 with timezone offset (e.g., `2026-12-29T08:03:00-05:00`, `2026-12-30T05:31:42+00:00`).
 - **IDs:** Serialized as JSON strings (`"1"`, `"42"`) even though SQLite uses integer primary keys, preserving strict `===`, `<select>`, and `data-do` matching in `app.js`.
 
 ### Category Mapping (SQLite <-> UI)
-`app.js` computes total spending across all non-`Transfer` outflows, while the donut chart groups only across `categories`. Add **`Debt Settlement`** and **`Uncategorized`** (plus two hex colors) to `categories` and `colors` in `app.js` so donut slices match the center total.
+`frontend/dist/app.js` includes both **`Debt Settlement`** and **`Uncategorized`** in `categories` and `colors` so donut slices match the center spending total.
 
 | UI `tx.cat` | SQLite (`transactions`) | Notes |
 | --- | --- | --- |
@@ -84,7 +86,11 @@ Every transaction object includes:
 - `status`: `"posted"` | `"pending"`
 - `source`: `"csv_import"` | `"gmail_alert"` | `"manual"`
 
-> **Frontend compatibility note:** `app.js` currently uses truthiness checks (`if (x.source)`) to detect imported CSV rows (locking account changes and treating transfers as single-sided). Because `"manual"` is truthy in JavaScript, update those guards to `x.source === 'csv_import'` (or `x.source && x.source !== 'manual'`) when adopting `source`.
+Implemented frontend rules (`frontend/dist/app.js`):
+- `isPosted(t)` returns `t.status !== 'pending' && t.source !== 'gmail_alert'`.
+- `amt()`, `income()`, `spent()`, and `detect()` exclude pending CSV rows and unmatched `gmail_alert` placeholders so totals match posted bank balances and recurring detection does not double-count charges.
+- Both row types still appear in transaction lists with visual badges (`Pending` / `Unmatched Gmail alert`).
+- Imported-row guards check `x.source && x.source !== 'manual'` so manual rows are not treated like locked CSV imports.
 
 ---
 
@@ -161,11 +167,11 @@ Response (`200 OK`):
 Read endpoints open `finance.db` with `?mode=ro` via direct Python imports (never spawning `status.py` as a subprocess).
 
 ### `GET /api/status`
-Lightweight health, ingestion summary, and change-detection endpoint. Shares the same `build_status_report(conn)` helper as `python status.py --json`.
+Lightweight health, ingestion summary, and change-detection endpoint. Calls `build_status_report(conn, db_path=DB_PATH)` from `status.py` (shared with `python status.py --json`).
 
 #### `data_version` & Polling
-- `data_version` is a short SHA-256 hex digest derived from DB file metadata (`st_mtime_ns`, `st_size`) and cheap table aggregates (row counts, `MAX(id)`, `SUM(amount_cents)`, `MAX(processed_at)`). It intentionally avoids SQLite `PRAGMA data_version`, which does not detect changes cleanly across fresh `?mode=ro` connections.
-- **Recommended frontend polling:** Call `GET /api/status` every 15–30 seconds only when `!document.hidden`, `!busy`, and `!dialog.open`. If `data_version` differs from the last loaded snapshot, fetch `GET /api/snapshot?reason=poll`, recompute recurring suggestions, and preserve `#search` focus / active state. On `401`, return to the lock screen.
+- `data_version` is a 16-character SHA-256 hex digest computed by `status.build_data_version()` from DB file metadata (`st_size`, `st_mtime_ns`, plus `-wal` if present) and cheap table aggregates (row counts, `MAX(id)`, sums, and latest timestamps). It intentionally avoids SQLite `PRAGMA data_version`, which does not reliably detect changes across fresh `?mode=ro` connections.
+- **Frontend polling (`app.js`):** Polls `GET /api/status` every **30 seconds** only when `!localVault`, `unlocked`, `!document.hidden`, `!busy`, and `!dialog.open`. When `data_version` changes, it fetches `GET /api/snapshot?reason=poll`, recomputes `suggestions = detect(data.tx)`, updates the Overview `Gmail activity` card, guards against stale responses via a `revision` counter, and restores `#search` focus and selection range. On `401`, it returns to the lock screen.
 
 Response (`200 OK`):
 ```json
@@ -229,8 +235,8 @@ Response (`200 OK`):
   "tracking": {
     "settlement_program_count": 1,
     "enrolled_debts_count": 3,
-    "savings_goals_count": 1,
-    "retirement_snapshots_count": 1
+    "savings_goals_count": 2,
+    "retirement_snapshots_count": 4
   }
 }
 ```
@@ -295,7 +301,18 @@ Response (`200 OK`):
     { "id": "1", "name": "Emergency Fund", "target": 100000, "amount": 25000 }
   ],
   "debts": [
-    { "id": "1", "status": "enrolled", "original_enrolled_cents": 450000 }
+    {
+      "id": "1",
+      "creditor_name": "Example Card A",
+      "original_enrolled_cents": 450000,
+      "current_reported_cents": 448500,
+      "status": "enrolled",
+      "negotiated_settlement_cents": null,
+      "program_fee_cents": null,
+      "settled_date": null,
+      "forgiven_cents": null,
+      "notes": null
+    }
   ],
   "settlement_program": [
     {
@@ -312,9 +329,11 @@ Response (`200 OK`):
     {
       "id": "1",
       "account_name": "401(k)",
+      "as_of_date": "2026-12-30",
       "balance_cents": 185000,
       "contribution_bps": 600,
-      "as_of_date": "2026-12-30"
+      "employer_match_cap_bps": 400,
+      "notes": null
     }
   ],
   "dismissed": ["coffeeclub"]
@@ -324,8 +343,10 @@ Response (`200 OK`):
 #### Field Notes
 - **`accounts.opening`:** SQLite does not store a static opening-balance column. The adapter synthesizes `opening = latest_posted_balance_cents - SUM(posted tx through snapshot as_of)` (preferring `csv_import`, falling back to `manual`) so `app.js`'s running `amt(a, date)` aligns with the bank balance history.
 - **`accounts.through`:** Latest `posting_date` of `csv_import` rows for that account, or `null` if none exist.
-- **`tx.to`:** Present only on paired `manual` transfers; omitted on single-sided `csv_import` / `gmail_alert` rows.
-- **`debts`:** Projects `enrolled_debts` rows (exact additional columns follow `db.py` schema).
+- **`tx.to`:** Present only on single-row `manual` transfers (`transactions.to_account_id`); omitted on single-sided `csv_import` / `gmail_alert` rows.
+- **`settlement_program`:** Always return as an array (even `[]`). `app.js` enables the read-only `Tracking` nav group (`Debt`, `Retirement`) whenever `Array.isArray(data.settlement_program)` is true. `draft_day` and `settlement_fee_bps` are nullable (`app.js` displays `"Not set"`).
+- **`debts`:** Projects `enrolled_debts` rows. `debtView()` requires `creditor_name`, `status`, `original_enrolled_cents`, `current_reported_cents`, and `negotiated_settlement_cents`; `program_fee_cents`, `settled_date`, `forgiven_cents`, and `notes` may also be included.
+- **`retirement`:** Projects `retirement_snapshots` rows. `retirementView()` reads `account_name`, `as_of_date`, `balance_cents`, `contribution_bps`, and `employer_match_cap_bps`.
 - **`bills.cycle`:** One of `"Weekly"`, `"Biweekly"`, `"Monthly"`, `"Quarterly"`, `"Yearly"`.
 
 ---
@@ -338,34 +359,36 @@ All writes run under the server write lock (`LOCK`) and return the created/updat
 | Method & Path | Request Body | Response |
 | --- | --- | --- |
 | `POST /api/accounts` | `{ "name": "Chase Checking", "opening": 100000, "account_type": "checking" }` (`account_type` optional, default `"checking"`) | `201` `{ "id", "name", "account_type", "opening", "through": null, "data_version" }` (`409` on duplicate name, case-insensitive) |
-| `PATCH /api/accounts/:id` | Subset of `{ "name", "opening", "account_type" }` (`opening` updates the baseline `manual` adjustment so current posted balance matches) | `200` updated account + `data_version` |
-| `DELETE /api/accounts/:id` | *(none)* | `200` `{ "deleted": true, "id", "data_version" }` (`409` if referenced by transactions) |
+| `PATCH /api/accounts/:id` | Subset of `{ "name", "opening", "account_type" }` (`app.js` omits `opening` when unchanged; when provided, updates the baseline `manual` adjustment so current posted balance matches) | `200` updated account + `data_version` |
+| `DELETE /api/accounts/:id` | *(none)* | `200` `{ "deleted": true, "id", "data_version" }` (`409` if referenced by `transactions.account_id` or `transactions.to_account_id`) |
 
 ### Transactions
 | Method & Path | Request Body | Response |
 | --- | --- | --- |
 | `POST /api/tx` | `{ "a": "1", "name": "Rent", "amount": -120000, "date": "2026-12-01", "cat": "Housing", "status": "posted", "to": "2", "notes": null }` (`status`, `to`, `notes` optional; `source` forced to `"manual"`; `to` required only for manual transfers) | `201` created `tx` object + `data_version` |
-| `PATCH /api/tx/:id` | Subset of `{ "name", "amount", "date", "cat", "a", "to", "notes", "status" }` (rejects `a` changes on `csv_import` / `gmail_alert` rows with `400`; keeps `import_hash` immutable) | `200` updated `tx` object + `data_version` |
-| `DELETE /api/tx/:id` | *(none)* | `200` `{ "deleted": true, "id", "data_version" }`. If deleting a `gmail_alert` row, also unlinks `processed_emails.linked_transaction_id` and marks that email `ignored` so future syncs do not recreate the placeholder. |
+| `PATCH /api/tx/:id` | Subset of `{ "name", "amount", "date", "cat", "a", "to", "notes", "status" }` (preserve omitted columns — `app.js` omits `a` on imported rows and omits `notes`/`status`; `to: null` clears `to_account_id` when converting a manual transfer back to expense/income; reject `a` changes on `csv_import` / `gmail_alert` rows with `400`; keep `import_hash` immutable) | `200` updated `tx` object + `data_version` |
+| `DELETE /api/tx/:id` | *(none)* | `200` `{ "deleted": true, "id", "data_version" }`. If deleting a `gmail_alert` row, also unlink `processed_emails.linked_transaction_id = NULL` and set `email_kind = 'ignored'` so `ingest_gmail.py` skips it on future syncs and does not recreate the placeholder. |
+
+*(Note: `app.js` sets the edit-modal date input's `max` to `x.date > today ? x.date : today` so future-dated pending CSV rows remain editable.)*
 
 ### Budgets
 | Method & Path | Request Body | Response |
 | --- | --- | --- |
-| `POST /api/budgets` | `{ "name": "Groceries", "target": 40000 }` (`target > 0`) | `201` `{ "id", "name", "target", "data_version" }` (`409` on duplicate category) |
+| `POST /api/budgets` | `{ "name": "Groceries", "target": 40000 }` (`target > 0`) | `201` `{ "id", "name", "target", "data_version" }` (`409` on duplicate category, case-insensitive) |
 | `PATCH /api/budgets/:id` | Subset of `{ "name", "target" }` | `200` `{ "id", "name", "target", "data_version" }` |
 | `DELETE /api/budgets/:id` | *(none)* | `200` `{ "deleted": true, "id", "data_version" }` |
 
 ### Recurring Bills
 | Method & Path | Request Body | Response |
 | --- | --- | --- |
-| `POST /api/bills` | `{ "name": "Internet", "amount": 6000, "due": "2027-01-05", "cycle": "Monthly", "detected": "internet" }` (`detected` optional) | `201` bill object + `data_version` (`409` on duplicate normalized merchant) |
+| `POST /api/bills` | `{ "name": "Internet", "amount": 6000, "due": "2027-01-05", "cycle": "Monthly", "detected": "internet" }` (`detected` optional; derive normalized key if omitted) | `201` bill object + `data_version` (`409` on duplicate `detected_key`) |
 | `PATCH /api/bills/:id` | Subset of `{ "name", "amount", "due", "cycle", "detected" }` | `200` bill object + `data_version` |
 | `DELETE /api/bills/:id` | *(none)* | `200` `{ "deleted": true, "id", "data_version" }` |
 
 ### Savings Goals
 | Method & Path | Request Body | Response |
 | --- | --- | --- |
-| `POST /api/goals` | `{ "name": "Emergency Fund", "target": 100000, "amount": 25000 }` (`target > 0`, `amount >= 0`) | `201` goal object + `data_version` |
+| `POST /api/goals` | `{ "name": "Emergency Fund", "target": 100000, "amount": 25000 }` (`target > 0`, `amount >= 0`; `app.js` omits `goal_type`, so default `savings_goals.goal_type` to `'goal'`) | `201` goal object + `data_version` |
 | `PATCH /api/goals/:id` | Subset of `{ "name", "target", "amount" }` | `200` goal object + `data_version` |
 | `DELETE /api/goals/:id` | *(none)* | `200` `{ "deleted": true, "id", "data_version" }` |
 
@@ -379,10 +402,13 @@ All writes run under the server write lock (`LOCK`) and return the created/updat
 
 ## 6. CSV Import Endpoint (`POST /api/import-csv`)
 
-Runs the canonical `import_chase_csv.py` logic directly so `import_hash`, pending rows (including future posting dates), stale-pending cleanup, internal transfer detection, and daily balance snapshots behave identically across CLI and UI.
+Calls `csv_import.import_csv_text()` (pending PR alongside the `import_chase_csv.py` refactor) so header detection, `import_hash`, pending rows (including future posting dates), stale-pending cleanup / in-place promotion, internal transfer detection, and daily balance snapshots behave identically across CLI and UI.
 
+- **Supported bank formats:**
+  - **Chase** (`import_chase_csv.py`): 7 required columns, `MM/DD/YYYY` dates, blank `Balance` = pending, existing `import_hash` preserved.
+  - **Deseret First** (`csv_import.py`): 14 required columns, 5-decimal monetary strings parsed strictly via `Decimal` (non-zero sub-cent digits rejected with `400`), `import_hash` keyed on `["deseret_first", account_id, transaction_id]` (ignoring non-unique `Reference Number`), conservative `Transaction Category` mapping (`Food & Dining` → `dining`, `Transfers` → `is_internal_transfer = 1`, `Deposits` / `Interest Income` → `NULL`), and in-place pending → posted promotion when `Transaction ID` is reused.
 - **Max size:** `csv_text` must be `<= 5,000,000` UTF-8 bytes (larger payloads return `413`).
-- **Privacy:** `csv_text` is written to a temporary file inside the server lock, processed, and deleted in a `finally` block (not persisted to `data/imports/`).
+- **Privacy & cleanliness:** `csv_text` is written to a temporary file inside the server lock, processed with a sanitized basename for `balance_snapshots.source_ref`, and deleted in a `finally` block (not persisted to `data/imports/`). Redirect `init_db()`'s stdout line while calling from the server to keep console output clean.
 
 Request (`Content-Type: application/json`):
 ```json
@@ -397,33 +423,47 @@ Response (`200 OK`):
 ```json
 {
   "account_id": "1",
+  "account_name": "Chase Checking",
+  "bank": "chase",
   "inserted": 4,
   "skipped": 28,
   "stale_pending_cleared": 1,
+  "kept_annotated_pending": 0,
   "snapshots_recorded": 1,
   "data_version": "c71e8b402a91f004"
 }
 ```
 
-After a successful import, the frontend displays the counts in a toast/notice and calls `GET /api/snapshot` to refresh the ledger.
+After a successful import, `app.js` displays the counts in a toast and calls `GET /api/snapshot` to refresh the ledger.
 
 ---
 
-## 7. Backend Schema Additions & Local Tooling
+## 7. Backend Schema & Local Tooling
 
-- **New SQLite tables in `db.py`:**
-  - `budgets` (`id`, `category`, `target_cents`)
-  - `recurring_bills` (`id`, `name`, `amount_cents`, `due_date`, `cycle`, `detected_key`)
+- **Implemented in `db.py` (`main`):**
+  - `budgets` (`id`, `category`, `target_cents`, `updated_at`)
+  - `recurring_bills` (`id`, `name`, `amount_cents`, `due_date`, `cycle`, `detected_key`, `updated_at`)
   - `dismissed_recurring` (`detected_key` primary key, `dismissed_at`)
-  - Manual paired transfers: optional `to_account_id` column on `transactions` (nullable foreign key to `accounts.id`) so `POST /api/tx` maps cleanly to `tx.to` without creating unlinked duplicate rows.
-- **Demo database (`seed_demo.py`):** Run `FINANCE_DATA_DIR=./demo_data python seed_demo.py` to generate synthetic accounts, transactions (posted/pending/placeholders), balance snapshots, ignored-email summaries, and sample non-Chase tracking rows without exposing real data or Gmail OAuth.
-- **Vault migration (`migrate_vault.py`):** One-off local script to move existing `COVE01` data (`6`-byte magic + `16`-byte salt + `12`-byte IV + AES-256-GCM ciphertext, PBKDF2-HMAC-SHA256 at `600,000` iterations) into `finance.db` with deduplication against existing CSV rows.
-- **CLI diagnostics:** `python status.py --json` outputs the same report shape as `GET /api/status` (omitting HTTP auth).
+  - `transactions.to_account_id` (nullable FK to `accounts(id)` with index `idx_tx_to_account`) for single-row manual transfers.
+- **CLI diagnostics (`status.py`, on `main`):** `python status.py --json` outputs the same report shape as `GET /api/status` (omitting HTTP auth), supporting `--db`, `--top`, `--stale-days`, and UTF-8 stdout/stderr on Windows.
+- **Demo database (`seed_demo.py`, on `main`):** Run `FINANCE_DATA_DIR=./demo_data python seed_demo.py` (flags: `--db`, `--reset`, `--today`, `--allow-default-db`) to generate synthetic accounts, ~12 months of posted/pending/placeholder transactions, balance snapshots, ignored-email summaries, budgets, recurring bills, dismissed suggestions, and tracking tables without touching real data or Gmail OAuth.
+- **Multi-bank CSV dispatcher (`csv_import.py` + `import_chase_csv.py`, pending PR):** Auto-detects Chase vs. Deseret First exports for both CLI (`--account`/`--type`, `--account-id`, `--bank`, `--db`, `--json`) and `POST /api/import-csv`.
+- **Vault migration (`migrate_vault.py`, planned):** One-off local script to decrypt `finance.vault` (`COVE01`: 6-byte magic + 16-byte salt + 12-byte IV + AES-256-GCM ciphertext, PBKDF2-HMAC-SHA256 at `600,000` iterations) directly into `finance.db` using Python's `cryptography` package (`getpass` prompt, no plaintext JSON written to disk), mapping UUIDs to SQLite IDs, recording a baseline `manual` snapshot, and deduplicating against existing rows.
 
 ---
 
-## 8. Open Decisions to Confirm
+## 8. Resolved Decisions & Minor Follow-Ups
 
-1. **`amt()` and `detect()` with `pending` / `gmail_alert` rows:** Confirm whether `amt()` should exclude `gmail_alert` placeholders (and/or `pending` CSV rows) so posted balances match Chase, and guard `detect()` against double-counting an unlinked email alert alongside a matching pending row.
-2. **`migrate_vault.py` decryption path:** Choose between direct `COVE01` decryption in Python (requires the `cryptography` package) or a temporary decrypted JSON export from the old frontend (pure stdlib).
-3. **Manual transfer editing:** Confirm whether `POST /api/tx` transfers remain single-row records using `to_account_id` (closest match to `app.js`) rather than two mirrored ledger rows.
+### Resolved Decisions
+1. **Pending & `gmail_alert` rows:** Both are returned in `GET /api/snapshot` with badges, and excluded from `amt()`, `income()`, `spent()`, and `detect()` via `isPosted()` so balances match posted bank balances and charges are not double-counted.
+2. **Encryption + dashboard login:** Use a VeraCrypt `.hc` file container (`exFAT`, 50–250 MB) via `FINANCE_DATA_DIR` for at-rest encryption alongside the `localhost.py` password-hash lock screen (`secrets/dashboard_auth.json`, 900s idle timeout) for UI access gating.
+3. **`migrate_vault.py` path:** Direct `COVE01` decryption in Python using `cryptography` — no unencrypted intermediate JSON export.
+4. **Manual transfers:** Single-row `transactions` records using `to_account_id` (matching `app.js`'s `{ a, to }` model directly).
+5. **Auto-refresh polling:** 30-second `GET /api/status` polling with `data_version` and `GET /api/snapshot?reason=poll`.
+6. **Non-Chase banks & Gmail alerts:** Gmail ingestion stays optional (Chase-only for now); Deseret First uses CSV import via `csv_import.py`.
+7. **Task tracking:** Managed in GitHub Projects on `quadsam/finance-monitor`.
+
+### Minor Follow-Ups (Post-v1 / Polish)
+- Verify on real Deseret First exports whether external payments ever arrive labeled `Transfers` in `Transaction Category` (which currently maps to `is_internal_transfer = 1`) and whether Deseret First exports pending rows.
+- Optionally hide the `Overview` `Gmail activity` card when `total_processed === 0` for non-Gmail users, and refresh `health` on navigation.
+- Review `maxlength="100"` on the transaction edit modal's `name` field for long bank descriptions, and confirm whether `Transactions` `Spending` filter should keep excluding pending/unmatched rows while category filters display them.
