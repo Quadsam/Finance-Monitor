@@ -11,6 +11,8 @@ const icons = {
   Budgets: 'M10 3a9 9 0 1 0 11 11H10zM14 2v8h8a9 9 0 0 0-8-8Z',
   Recurring: 'M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4m14-1v2a3 3 0 0 1-3 3H3',
   Goals: 'M21 12a9 9 0 1 1-9-9M17 12a5 5 0 1 1-5-5m0 5 6-6m0 0h3l1-3-3 0V1l-2 2v4',
+  Debt: 'M3 5h18v14H3z M3 10h18 M6 15h4',
+  Retirement: 'M3 3v18h18 M6 15l5-5 3 3 7-8 M16 5h5v5',
   card: 'M3 5h18v14H3zM3 10h18M6 15h4',
   Settings:
     'M10 2h4l.7 2.6 2 .9 2.6-1 2 3.5-2 2 .1 3.5 2 2.1-2 3.5-2.6-.8-2.1 1-.7 2.7h-4l-.8-2.7-2-1-2.6.8-2-3.5 2-2.1V10l-2-2 2-3.5 2.6 1 2-.9zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',
@@ -50,8 +52,7 @@ const esc = (s) =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
   );
 
-const id = () => crypto.randomUUID(),
-  pad = (n) => String(n).padStart(2, '0'),
+const pad = (n) => String(n).padStart(2, '0'),
   iso = (d) => [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join('-'),
   day = (s) => new Date(s + 'T12:00:00'),
   shift = (s, n) => {
@@ -130,6 +131,7 @@ try {
   document.body.classList.toggle('dark', localStorage.getItem('darkMode') === 'true');
 } catch {}
 let data = blank(),
+  health = null,
   page = 'Overview',
   period = current,
   range = 6,
@@ -137,7 +139,10 @@ let data = blank(),
   catFilter = '',
   acctFilter = '',
   limit = 60,
-  vault = null,
+  localVault = false,
+  unlocked = false,
+  polling = false,
+  revision = 0,
   busy = false;
 
 const endDate = () => (period === current ? today : shift(month(period, 1), -1)),
@@ -207,44 +212,89 @@ const navs = [
 ];
 const nav = (n) => btn(n, 'nav:' + n, 'nav ' + (page === n ? 'active' : ''), n);
 
-async function api(route, options = {}) {
-  const token = document.querySelector('meta[name=session]').content;
+async function api(route, method = 'GET', payload) {
+  const headers = { 'X-Session-Token': document.querySelector('meta[name=session]').content };
+  if (payload !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch('/api/' + route, {
-    ...options,
+    method,
     cache: 'no-store',
-    headers: { 'X-Session-Token': token, ...options.headers },
+    headers,
+    body: JSON.stringify(payload),
   });
-  if (response.status === 412)
-    throw Error('Another tab changed your data. Reload before saving again.');
-  if (response.status === 413) throw Error('Vault exceeds the 25 MB limit.');
-  if (!response.ok)
-    throw Error('Cannot access your vault. Check the server and folder permissions.');
-  return response;
+  if (response.status === 401 && !route.startsWith('auth')) {
+    lockScreen();
+    throw new DOMException('Dashboard locked', 'AbortError');
+  }
+  if (route === 'auth' && response.status === 404) {
+    const status = await api('status');
+    if (typeof status.exists !== 'boolean') throw Error('Unsupported server.');
+    if (!localVault) {
+      await new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = '/dist/vault.js';
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.append(script);
+      });
+      localVault = true;
+    }
+    return { configured: status.exists, unlocked: false };
+  }
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    throw Error(response.ok ? 'Invalid server response.' : 'Request failed (' + response.status + ').');
+  }
+  if (!result || typeof result !== 'object') throw Error('Invalid server response.');
+  if (!response.ok) throw Error(result.error || 'Request failed.');
+  return result;
+}
+
+function applySnapshot(snapshot) {
+  data = { ...blank(), ...snapshot };
+  suggestions = detect(data.tx);
+  revision++;
+}
+
+async function openDashboard() {
+  const snapshot = await api('snapshot');
+  applySnapshot(snapshot);
+  unlocked = true;
+  period = current;
+  go(data.accounts.length ? 'Overview' : 'Accounts');
+  if (!busy && page === 'Overview') poll();
 }
 
 async function startScreen() {
-  document.title = 'Personal vault';
+  document.title = 'Dashboard login';
   document.body.classList.remove('open');
   root.innerHTML =
-    '<section class="start-screen"><div class="card start-card" id="login">Checking local storage…</div></section>';
+    '<section class="start-screen"><div class="card start-card" id="login">Checking login…</div></section>';
   const panel = $('#login');
   if (location.protocol === 'file:') {
-    panel.textContent = 'Run Start.cmd to open the dashboard with local storage.';
+    panel.textContent = 'Run Start.cmd on Windows or python3 -I -B localhost.py on Linux, then open the address it prints.';
     return;
   }
   try {
-    const { exists } = await (await api('status')).json();
+    const auth = await api('auth');
+    if (!panel.isConnected) return;
+    if (typeof auth.configured !== 'boolean' || typeof auth.unlocked !== 'boolean') throw Error('Unsupported server.');
+    if (auth.unlocked) return await openDashboard();
+    const exists = auth.configured;
+    const setup = localVault
+      ? 'Use at least 12 characters. This password encrypts your local vault. There is no password recovery.'
+      : 'Use at least 12 characters. This password protects access to the dashboard.';
     panel.innerHTML = `
  <span class="bubble">${ic('lock', 22)}</span>
  <h1>${exists ? 'Welcome back' : 'Create a password'}</h1>
- <p>${exists ? 'Unlock your local dashboard.' : 'Your encrypted data stays in this folder. Use at least 12 characters. There is no password recovery.'}</p>
+ <p>${exists ? 'Unlock your local dashboard.' : setup}</p>
  <form autocomplete="off">
  <label>Password<input name="pass" required type="password" minlength="12" autocomplete="${exists ? 'current-password' : 'new-password'}"></label>
  ${exists ? '' : '<label>Confirm password<input name="check" required type="password" minlength="12" autocomplete="new-password"></label>'}
  <div id="err" role="alert"></div>
  <button class="btn primary full">${exists ? 'Unlock' : 'Create password'}</button>
- </form>
- ${exists ? '' : '<small>Already have a vault? Before setup, copy it to data/finance.vault and refresh.</small>'}`;
+ </form>`;
     panel.querySelector('form').onsubmit = async (e) => {
       e.preventDefault();
       if (busy) return;
@@ -255,29 +305,34 @@ async function startScreen() {
         const f = new FormData(form);
         const pass = f.get('pass');
         if (!exists && pass !== f.get('check')) throw Error('Passwords do not match.');
-        const result = await accessVault(pass, exists);
-        if (!panel.isConnected) return;
-        vault = result.v;
-        data = result.d;
-        suggestions = detect(data.tx);
-        lastActive = Date.now();
-        period = current;
-        go(data.accounts.length ? 'Overview' : 'Accounts');
+        if (localVault) {
+          const result = await accessVault(pass, exists);
+          if (!panel.isConnected) return;
+          vault = result.v;
+          applySnapshot(result.d);
+          lastActive = Date.now();
+          unlocked = true;
+          period = current;
+          go(data.accounts.length ? 'Overview' : 'Accounts');
+          return;
+        }
+        await api(exists ? 'auth/unlock' : 'auth/setup', 'POST', { password: pass });
+        if (panel.isConnected) await openDashboard();
       } catch (error) {
-        panel.querySelector('#err').textContent = error.message;
+        if (panel.isConnected) panel.querySelector('#err').textContent = error.message;
       } finally {
         busy = false;
         form.querySelector('button').disabled = false;
+        if (unlocked && page === 'Overview') poll();
       }
     };
   } catch {
-    panel.textContent =
-      'Start the dashboard with Start.cmd and reopen the address printed there.';
+    if (panel.isConnected) panel.textContent = 'Check that the local dashboard server is running and reload.';
   }
 }
 
 function render() {
-  if (!vault) return startScreen();
+  if (!unlocked) return startScreen();
 
   document.title = page;
   let fresh = iso(new Date());
@@ -289,6 +344,8 @@ function render() {
   }
   let dated = ['Overview', 'Transactions', 'Budgets'].includes(page);
 
+  const tracking = Array.isArray(data.settlement_program);
+  const readOnly = page === 'Debt' || page === 'Retirement';
   let primary = {
     Accounts: ['Add account', 'accounts'],
     Budgets: ['Set budget', 'budgets'],
@@ -299,7 +356,7 @@ function render() {
   document.body.classList.remove('open');
   root.innerHTML =
     '<div class="shade" data-do="menu"></div><aside>' +
-    navs
+    (tracking ? [...navs, ['Tracking', 'Debt', 'Retirement']] : navs)
       .map(
         ([h, ...list]) =>
           (h ? '<div class="navtitle">' + h + '</div>' : '') + list.map(nav).join(''),
@@ -307,10 +364,10 @@ function render() {
       .join('') +
     '<div class="bottom">' +
     nav('Settings') +
-    '<button class="user" data-do="vault"><span class="bubble">' +
+    '<button class="user" data-do="workspace"><span class="bubble">' +
     ic('lock') +
     '</span><div class="grow"><b>' +
-    'Personal vault' +
+    'Dashboard access' +
     '</b><small>' +
     'Saved locally' +
     '</small></div>' +
@@ -320,7 +377,7 @@ function render() {
     '<h1>' +
     page +
     '</h1>' +
-    btn('Vault', 'vault', 'link mobile', 'lock') +
+    btn('Lock', 'workspace', 'link mobile', 'lock') +
     '</div><div class="actions">' +
     (dated
       ? '<div class="btn date">' +
@@ -330,7 +387,7 @@ function render() {
         '</div>'
       : '') +
     btn(document.body.classList.contains('dark') ? 'Light' : 'Dark', 'theme', 'btn') +
-    '<button class="btn primary" data-do="edit:' +
+    (readOnly ? '' : '<button class="btn primary" data-do="edit:' +
     primary[1] +
     '" aria-label="' +
     primary[0] +
@@ -340,12 +397,14 @@ function render() {
     ic('plus', 18) +
     '<span>' +
     primary[0] +
-    '</span></button></div></div><section id="body"></section></div></main>';
+    '</span></button>') + '</div></div><section id="body"></section></div></main>';
   if (dated) {
     $('[data-do=next]').disabled = period === current;
     $('[data-do=prev]').disabled = period <= '1900-01-01';
   }
   $('#body').innerHTML =
+    page === 'Debt' ? debtView() :
+    page === 'Retirement' ? retirementView() :
     page === 'Overview'
       ? overview()
       : page === 'Transactions'
@@ -458,7 +517,7 @@ function overview() {
     '</div><div class="rows">' +
     (bills().slice(0, 5).map(billRow).join('') ||
       empty('No bills scheduled.', 'edit:bills', 'Add bill')) +
-    '</div></div></div>'
+    '</div></div></div>' + gmailHealth()
   );
 }
 
@@ -903,6 +962,7 @@ root.oninput = (e) => {
   }
 };
 root.onchange = (e) => {
+  if (!['account', 'category'].includes(e.target.id)) return;
   if (e.target.id === 'account') acctFilter = e.target.value;
   if (e.target.id === 'category') catFilter = e.target.value;
   limit = 60;
@@ -931,6 +991,69 @@ function progress(val, total, c = '#009982') {
     c +
     '"></i></div>'
   );
+}
+
+function detailRow(label, value) {
+  return '<div class="row"><span class="grow">' + esc(label) + '</span><b>' + value + '</b></div>';
+}
+
+function debtView() {
+  const programs = (data.settlement_program || []).map(program =>
+    '<div class="card"><h2>' + esc(program.provider_name) + '</h2>' +
+    detailRow('Escrow balance', money(program.escrow_balance_cents)) +
+    detailRow('Monthly draft', money(program.monthly_draft_cents)) +
+    detailRow('Draft day', esc(program.draft_day ?? 'Not set')) +
+    detailRow('Settlement fee', program.settlement_fee_bps == null ? 'Not set' : esc(program.settlement_fee_bps / 100) + '%') + '</div>'
+  );
+  const debts = data.debts.map(debt =>
+    '<div class="card"><div class="between"><h2>' + esc(debt.creditor_name) +
+    '</h2><span class="pill">' + esc(debt.status.replaceAll('_', ' ')) + '</span></div>' +
+    detailRow('Original debt', money(debt.original_enrolled_cents)) +
+    detailRow('Reported balance', debt.current_reported_cents == null ? 'Not reported' : money(debt.current_reported_cents)) +
+    (debt.negotiated_settlement_cents == null ? '' :
+      detailRow('Negotiated settlement', money(debt.negotiated_settlement_cents))) + '</div>'
+  );
+  return '<div class="cards">' + (programs.join('') || '<div class="card">No settlement program.</div>') +
+    '</div><h2 style="margin:24px 0 12px">Enrolled debts</h2><div class="cards">' +
+    (debts.join('') || '<div class="card">No enrolled debts.</div>') + '</div>';
+}
+
+function retirementView() {
+  const accounts = new Map();
+  for (const snapshot of data.retirement) {
+    const name = snapshot.account_name;
+    if (!accounts.has(name)) accounts.set(name, []);
+    accounts.get(name).push(snapshot);
+  }
+  if (!accounts.size) return '<div class="card">' + empty('No retirement snapshots yet.') + '</div>';
+  const cards = [];
+  for (const [name, snapshots] of accounts) {
+    snapshots.sort((a, b) => b.as_of_date.localeCompare(a.as_of_date));
+    const latest = snapshots[0];
+    const values = snapshots.map(s => s.balance_cents).reverse();
+    const chart = values.length > 1
+      ? '<svg viewBox="0 0 320 90" role="img" aria-label="Balance history"><path fill="none" stroke="#009982" stroke-width="3" d="' +
+        line(values, 320, 90, 5).path + '"/></svg>'
+      : '';
+    cards.push('<div class="card"><h2>' + esc(name) + '</h2>' +
+      detailRow('Latest balance', money(latest.balance_cents)) + chart +
+      (latest.contribution_bps == null ? '' : detailRow('Contribution', esc(latest.contribution_bps / 100) + '%')) +
+      (latest.employer_match_cap_bps == null ? '' : detailRow('Employer match cap', esc(latest.employer_match_cap_bps / 100) + '%')) +
+      '<h3>Snapshots</h3>' + snapshots.map(s => detailRow(s.as_of_date, money(s.balance_cents))).join('') +
+      '</div>');
+  }
+  return '<div class="cards">' + cards.join('') + '</div>';
+}
+
+function gmailHealth() {
+  if (!health?.gmail) return '';
+  const gmail = health.gmail;
+  const latest = gmail.latest_received_at ? new Date(gmail.latest_received_at).toLocaleString() : 'No emails yet';
+  return '<div class="card"><h2>Gmail activity</h2>' +
+    detailRow('Emails processed', esc(gmail.total_processed)) +
+    detailRow('Awaiting CSV match', esc(gmail.awaiting_csv_link)) +
+    detailRow('Aged unmatched alerts', esc(health.pending?.aged_placeholders?.length ?? 'Unavailable')) +
+    detailRow('Latest email', esc(latest)) + '</div>';
 }
 
 function collection() {
@@ -1008,14 +1131,14 @@ function collection() {
 }
 
 function settings() {
-  return (
-    '<div class="card single"><h2>' +
-    'Personal vault</h2><p>Changes save to data/finance.vault. Lock your vault before moving the file.</p><div class="tools">' +
-    btn('Lock vault', 'lock', 'btn primary', 'lock') +
-    btn('Save backup', 'backup', 'btn', 'csv') +
-    '</div><h2>Moving to another PC</h2><p>Stop the server. Copy the folder including data to the other PC, run Start.cmd and unlock with your password. Keep the file on a local drive outside cloud sync and source control.</p><h2>Privacy</h2><p>Data stays in this tab and your selected encrypted file. Lock before stepping away. An idle check locks the vault after about 15 minutes, discarding unfinished forms.</p>' +
-    '</div>'
-  );
+  if (localVault) return '<div class="card single"><h2>Personal vault</h2>' +
+    '<p>Your encrypted records are saved in data/finance.vault.</p>' +
+    btn('Lock dashboard', 'lock', 'btn primary', 'lock') +
+    btn('Save backup', 'backup', 'btn', 'csv') + '</div>';
+  return '<div class="card single"><h2>Dashboard access</h2>' +
+    '<p>The server locks the dashboard after inactivity. Your password controls access to the web interface.</p>' +
+    btn('Lock dashboard', 'lock', 'btn primary', 'lock') +
+    '<h2>Local storage</h2><p>Financial records are stored in finance.db. Use a VeraCrypt container for the data folder to encrypt files on disk.</p></div>';
 }
 
 function modal(title, body, onSave, label = 'Save', extra = '') {
@@ -1046,7 +1169,7 @@ function modal(title, body, onSave, label = 'Save', extra = '') {
     try {
       await onSave(Object.fromEntries(new FormData(e.target)));
     } catch (err) {
-      if (err.name !== 'AbortError') $('#err').textContent = err.message;
+      if (err.name !== 'AbortError' && $('#err')) $('#err').textContent = err.message;
     } finally {
       busy = false;
       if (submit) submit.disabled = false;
@@ -1106,15 +1229,31 @@ const select = (label, name, arr, v) =>
   '</select></label>';
 const pair = (a, b) => '<div class="pair">' + a + b + '</div>';
 
-async function commit(fn) {
-  if (!vault) throw Error('Open a vault before editing.');
-  const active = vault;
-  const next = structuredClone(data);
-  fn(next);
-  await writeVault(active, next);
-  if (vault !== active) throw Error('The vault was locked. Reopen to check your changes.');
-  data = next;
+async function write(resource, key, payload) {
+  if (localVault) return writeLocal(resource, key, payload);
+  const route = key ? resource + '/' + encodeURIComponent(key) : resource;
+  const method = payload === undefined ? 'DELETE' : key ? 'PATCH' : 'POST';
+  const result = await api(route, method, payload);
+  if (resource === 'dismissed') {
+    (data.dismissed ??= []).push(result.detected);
+  } else if (method === 'DELETE') {
+    data[resource] = data[resource].filter(row => row.id !== key);
+  } else if (resource !== 'import-csv') {
+    const { data_version, ...row } = result;
+    const index = data[resource].findIndex(item => item.id === row.id);
+    if (index < 0) data[resource].push(row);
+    else data[resource][index] = row;
+  }
+  revision++;
   suggestions = detect(data.tx);
+  try {
+    applySnapshot(await api('snapshot'));
+  } catch (error) {
+    if (!unlocked) throw error;
+    data.data_version = null;
+    return { ...result, refreshFailed: true };
+  }
+  return result;
 }
 
 function edit(k, key, after) {
@@ -1136,7 +1275,7 @@ function edit(k, key, after) {
           'date',
           x.date || endDate(),
           'date',
-          'min="1900-01-01" max="' + today + '"',
+          'min="1900-01-01" max="' + (x.date > today ? x.date : today) + '"',
         ),
       ) +
       select('Account', 'a', accts(), x.a) +
@@ -1151,7 +1290,7 @@ function edit(k, key, after) {
         'number',
         'step=".01"',
       ) +
-      '<p class="muted">Use the current posted balance, excluding pending purchases. Your first CSV adds history without changing this balance by default.</p>';
+      '<p class="muted">Use the current posted balance, excluding pending purchases. Imported bank balances can update this amount.</p>';
   else if (k === 'budgets')
     s =
       select('Category', 'name', categories, x.name) +
@@ -1177,7 +1316,7 @@ function edit(k, key, after) {
     title,
     s,
     async (f) => {
-      let item = { ...f, id: key || id(), name: f.name.trim() };
+      let item = { ...f, name: f.name.trim() };
       if (!item.name) throw Error('Please enter a name.');
       for (let n of ['amount', 'opening', 'target']) if (n in item) item[n] = cents(item[n]);
       if (k === 'bills') {
@@ -1185,11 +1324,9 @@ function edit(k, key, after) {
         if (data.bills.some(b => b.id !== key && merchant(b.name) === merchant(item.name)))
           throw Error('A bill already exists for this merchant.');
       }
-      if (k === 'accounts') {
-        if (key) {
-          item.opening += x.opening - amt(x);
-          item.through = x.through;
-        } else item.through = null;
+      if (k === 'accounts' && key) {
+        if (localVault) item.opening += x.opening - amt(x);
+        else if (item.opening === amt(x)) delete item.opening;
       }
       if (k === 'tx') {
         if (f.kind === 'Expense' || (f.kind === 'Transfer' && (!imported || x.amount < 0)))
@@ -1204,18 +1341,16 @@ function edit(k, key, after) {
         data[k].some((o) => o.id !== key && o.name.toLowerCase() === item.name.toLowerCase())
       )
         throw Error('An entry already exists for this name or category.');
-      if (k === 'tx' && x.status) item.status = x.status;
-      if (k === 'tx' && x.source) {
-        if (imported && x.a !== item.a)
+
+      if (k === 'tx' && imported) {
+        if (x.a !== item.a)
           throw Error(
             'To change accounts, delete this imported entry and reimport it in the correct account.',
           );
-        item.source = x.source;
+        if (!localVault) delete item.a;
       }
-      await commit((d) => {
-        if (key) d[k][d[k].findIndex((o) => o.id === key)] = item;
-        else d[k].push(item);
-      });
+      if (k === 'tx' && key && x.to && f.kind !== 'Transfer') item.to = null;
+      const result = await write(k, key, item);
       if (after && k === 'accounts') {
         render();
         return after === 'tx' ? edit('tx') : importCSV();
@@ -1224,7 +1359,7 @@ function edit(k, key, after) {
         period = month(item.date);
         catFilter = query = acctFilter = '';
       }
-      done('Saved to your vault');
+      done(result.refreshFailed ? 'Saved. Refresh pending.' : 'Saved');
     },
     'Save',
     key ? btn('Delete', 'delete:' + k + ':' + key, 'btn danger') : '',
@@ -1235,9 +1370,9 @@ function edit(k, key, after) {
     function cond() {
       $('#conditional').innerHTML =
         kind.value === 'Transfer' && imported
-          ? '<p>This CSV row records only the ' +
+          ? '<p>This imported row records only the ' +
             (x.amount > 0 ? 'incoming' : 'outgoing') +
-            ' side. Import the other account separately.</p>'
+            ' side. The other account is tracked separately.</p>'
           : kind.value === 'Transfer'
             ? data.accounts.length > 1
               ? select(
@@ -1269,8 +1404,8 @@ function remove(k, key) {
     'Delete ' + singular[k] + '?',
     '<p>This removes the record and updates your totals. This cannot be undone.</p>',
     async () => {
-      await commit((d) => (d[k] = d[k].filter((t) => t.id !== key)));
-      done('Deleted');
+      const result = await write(k, key);
+      done(result.refreshFailed ? 'Deleted. Refresh pending.' : 'Deleted');
     },
     'Delete',
   );
@@ -1325,292 +1460,91 @@ function details() {
   );
 }
 
-function parseCSV(text, a) {
-  let matrix = [],
-    row = [],
-    v = '',
-    quoted = false;
-  for (let i = 0; i <= text.length; i++) {
-    let c = text[i] ?? '\n';
-    if (c === '"') {
-      if (quoted && text[i + 1] === '"') {
-        v += '"';
-        i++;
-      } else quoted = !quoted;
-    } else if (!quoted && (c === ',' || c === '\n' || c === '\r')) {
-      row.push(v.trim());
-      v = '';
-      if (c !== ',') {
-        if (row.some(Boolean)) matrix.push(row);
-        row = [];
-      }
-    } else v += c;
-  }
-  if (quoted || matrix.length < 2) throw Error('The CSV is empty or has unmatched quotes.');
-  const head = matrix.shift().map((x) => x.trim().toLowerCase());
-  const dateHeader = ['posting date', 'posted date', 'date'].find((h) => head.includes(h));
-  const cols = [dateHeader, 'description', 'amount'].map((x) => head.indexOf(x));
-  if (cols.includes(-1))
-    throw Error(
-      'Use Date (or Posting Date or Posted Date), Description and Amount. Expenses must be negative.',
-    );
-
-  let matches = new Map(),
-    existing = new Set(data.tx.map((t) => t.source)),
-    duplicates = 0,
-    pending = 0,
-    out = [];
-  for (let [i, row] of matrix.entries()) {
-    const status = row[head.indexOf('posting status')];
-    if (status && status.toLowerCase() !== 'posted') {
-      pending++;
-      continue;
-    }
-    let [s, n, v] = cols.map((j) => row[j]),
-      m = s?.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/),
-      date = m ? m[3] + '-' + pad(m[1]) + '-' + pad(m[2]) : s;
-    if (
-      !n ||
-      !/^\d{4}-\d\d-\d\d$/.test(date) ||
-      iso(day(date)) !== date ||
-      date > today ||
-      date < '1900-01-01' ||
-      !v
-    )
-      throw Error(
-        'Check the date, amount and description on row ' +
-          (i + 2) +
-          '. Only posted transactions through today are supported.',
-      );
-    let amount = cents(v.replace(/(\.\d{2})0+$/, '$1'));
-    if (!amount) continue;
-
-    let base = JSON.stringify([a, date, n, amount]),
-      count = matches.get(base) || 0;
-    matches.set(base, count + 1);
-
-    const legacy = base + '#' + count;
-    const transactionId = row[head.indexOf('transaction id')];
-    const source = transactionId ? JSON.stringify([a, transactionId]) : legacy;
-    if (existing.has(source) || existing.has(legacy)) {
-      duplicates++;
-      continue;
-    }
-    existing.add(source);
-    const bankCategory = row[head.indexOf('transaction category')] || '';
-    const transfer =
-      /\b(xfer|transfer)\b.*\b(from|to|chk|sav|checking|savings)\b/i.test(n) ||
-      /^transfers?$/i.test(bankCategory);
-    let cat = transfer
-      ? 'Transfer'
-      : amount > 0
-        ? 'Income'
-        : /walmart|smith.s|trader joe|grocery|whole foods/i.test(n)
-          ? 'Groceries'
-          : /amazon|target/i.test(n)
-            ? 'Shopping'
-            : /shell|chevron|uber/i.test(n)
-              ? 'Transport'
-              : /starbucks|restaurant|chipotle/i.test(n)
-                ? 'Dining'
-                : 'Other';
-    out.push({ id: id(), source, date, name: n, amount, cat, a });
-  }
-  return { out, duplicates, pending };
-}
-
 function importCSV() {
+  if (localVault) return importVaultCSV();
   if (!data.accounts.length) return edit('accounts', null, 'csv');
   modal(
     'Import CSV',
     select('Destination account', 'a', accts()) +
       '<label>Bank export<input type="file" name="csv" required accept=".csv,text/csv"></label>' +
-      '<p class="muted">Use Date, Description and Amount columns. Posting Date or Posted Date also works. Expenses must be negative. Balance columns are ignored.</p>',
-
-    async (f) => {
-      if (f.csv.size > 5000000) throw Error('Choose a file under 5 MB.');
-      let { out, duplicates, pending } = parseCSV(await f.csv.text(), f.a);
-      if (!out.length)
-        throw Error('No new rows. ' + duplicates + ' duplicates, ' + pending + ' unposted.');
-      if (out.length > 3000)
-        throw Error('Please split this export into batches of up to 3,000 rows.');
-
-      reviewImport(f.a, out, duplicates, pending);
-    },
-    'Review',
-  );
-}
-
-function addRows(d, accountId, rows) {
-  const account = d.accounts.find((x) => x.id === accountId);
-  for (const { included, ...row } of rows) {
-    if (included) account.opening -= row.amount;
-    if (!account.through || row.date > account.through) account.through = row.date;
-    d.tx.push(row);
-  }
-}
-
-function reviewImport(accountId, out, duplicates, pending) {
-  const account = data.accounts.find((x) => x.id === accountId);
-  const history = data.tx.filter((t) => t.a === accountId && t.source && t.source !== 'manual');
-  const cutoff = account.through || sorted(history)[0]?.date;
-  const first = !cutoff;
-  const known = new Set(
-    data.tx
-      .filter((t) => isPosted(t) && t.a !== accountId && t.cat === 'Transfer')
-      .map((t) => t.date + '|' + t.amount),
-  );
-  const items = out
-    .map((t, i) => {
-      const paired = known.has(t.date + '|' + -t.amount);
-      const included = first || t.date < cutoff;
-      return `<div class="import-row">
- <div class="between"><b>${esc(t.name)}</b>${money(t.amount)}</div>
- <small>${t.date}${paired ? ' · Possible transfer match' : ''}</small>
- <select aria-label="Category" name="r${i}">${options([...(t.amount > 0 ? ['Income'] : categories), 'Transfer', 'Skip'], t.cat)}</select>
- <label><input name="h${i}" type="checkbox" ${included ? 'checked' : ''}> Already in balance</label></div>`;
-    })
-    .join('');
-  modal(
-    'Review import',
-    `
- <p>${esc(account.name)} · ${out.length} new · ${duplicates} duplicates · ${pending} unposted</p>
- <p class="muted">${first ? 'First import keeps your entered balance. Uncheck purchases or deposits made since that balance.' : 'Older than ' + cutoff + ' defaults to history. Check any same-day entries already counted.'} Review transfer suggestions. Import each side in its own account.</p>
- <div class="notice" id="projection"></div>
- <div class="scroll">${items}</div>`,
-    async () => {
-      const selected = selection();
-      if (!selected.length) throw Error('Select at least one row.');
-      await commit((d) => addRows(d, accountId, selected));
-      period = month(sorted(selected)[0].date);
-      dialog.close();
-      go('Transactions');
-      toast(selected.length + ' rows imported');
+      '<p class="muted">Choose a bank export up to 5 MB.</p>',
+    async ({ a, csv }) => {
+      if (csv.size > 5000000) throw Error('Choose a file no larger than 5 MB.');
+      const result = await write('import-csv', null, {
+        account_id: a,
+        csv_text: await csv.text(),
+        filename: csv.name,
+      });
+      done(result.inserted + ' added · ' + result.skipped + ' skipped · ' +
+        result.stale_pending_cleared + ' pending cleared · ' + result.snapshots_recorded + ' balances saved' +
+        (result.refreshFailed ? ' · Refresh pending' : ''));
     },
     'Import',
   );
-  const controls = dialog.querySelector('form').elements;
-  function selection() {
-    return out
-      .map((row, i) => ({
-        ...row,
-        cat: controls['r' + i].value,
-        included: controls['h' + i].checked,
-      }))
-      .filter((t) => t.cat !== 'Skip');
-  }
-  const before = amt(account);
-  function preview() {
-    const change = sum(selection(), (t) => (t.included ? 0 : t.amount));
-    $('#projection').textContent = 'Balance: ' + usd(before) + ' → ' + usd(before + change);
-  }
-  dialog.querySelector('form').onchange = preview;
-  preview();
 }
 
-const enc = new TextEncoder(),
-  dec = new TextDecoder(),
-  random = (n) => crypto.getRandomValues(new Uint8Array(n));
-
-async function derive(pass, salt) {
-  let base = await crypto.subtle.importKey('raw', enc.encode(pass), 'PBKDF2', false, [
-    'deriveKey',
-  ]);
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  );
-}
-
-async function seal(v, d) {
-  let iv = random(12),
-    cipher = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv },
-      v.key,
-      enc.encode(JSON.stringify(d)),
-    );
-  return new Blob([new Uint8Array([67, 79, 86, 69, 48, 49]), v.salt, iv, cipher]);
-}
-
-async function unseal(buffer, pass) {
-  let bytes = new Uint8Array(buffer);
-  if (![67, 79, 86, 69, 48, 49].every((b, i) => bytes[i] === b))
-    throw Error('Choose a valid encrypted vault file.');
-  let salt = bytes.slice(6, 22),
-    iv = bytes.slice(22, 34),
-    key = await derive(pass, salt);
-  try {
-    let d = JSON.parse(
-      dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, bytes.slice(34))),
-    );
-    if (!Object.keys(blank()).every((k) => Array.isArray(d[k]))) throw Error();
-    return { d, key, salt };
-  } catch {
-    throw Error('The passphrase is incorrect or the file is damaged.');
-  }
-}
-
-async function writeVault(v, d) {
-  const headers = { 'Content-Type': 'application/octet-stream' };
-  if (v.tag) headers['If-Match'] = v.tag;
-  else headers['If-None-Match'] = '*';
-  const response = await api('vault', { method: 'POST', headers, body: await seal(v, d) });
-  v.tag = response.headers.get('ETag');
-}
-
-async function accessVault(pass, exists) {
-  if (exists) {
-    const response = await api('vault');
-    const { d, key, salt } = await unseal(await response.arrayBuffer(), pass);
-    return { d, v: { salt, key, tag: response.headers.get('ETag') } };
-  }
-  const salt = random(16);
-  const v = { salt, key: await derive(pass, salt) };
-  const d = blank();
-  await writeVault(v, d);
-  return { v, d };
-}
-
-function lock() {
-  dialog.innerHTML = '';
-  vault = null;
-  data = blank();
-  suggestions = [];
-  period = current;
-
+function lockScreen() {
+  unlocked = false;
+  revision++;
   dialog.close();
-  go('Overview');
-  toast('Vault locked');
+  dialog.innerHTML = '';
+  data = blank();
+  health = null;
+  suggestions = [];
+  query = acctFilter = catFilter = '';
+  page = 'Overview';
+  clearTimeout(toastTimer);
+  $('#toast').textContent = '';
+  startScreen();
 }
 
 function workspace() {
-  modal(
-    'Personal vault',
-    '<p>Your changes are saved to data/finance.vault.</p><div class="tools">' +
-      btn('Lock vault', 'lock', 'btn primary', 'lock') +
-      btn('Save backup', 'backup', 'btn', 'csv') +
-      '</div>',
-  );
+  modal('Dashboard access',
+    '<p>Lock the dashboard to require your password again.</p>' +
+    (localVault ? btn('Save backup', 'backup', 'btn', 'csv') : '') +
+    btn('Lock dashboard', 'lock', 'btn primary', 'lock'));
 }
 
-let lastActive = Date.now();
-for (let event of ['pointerdown', 'keydown', 'wheel'])
-  document.addEventListener(event, () => (lastActive = Date.now()), { passive: true });
-setInterval(() => {
-  if (!busy && vault && Date.now() - lastActive > 900000) lock();
-}, 10000);
-window.addEventListener('pagehide', () => {
-  if (vault) lock();
-});
+function canPoll() {
+  return !localVault && location.protocol !== 'file:' && unlocked && !document.hidden && !busy && !dialog.open;
+}
+
+async function poll() {
+  if (!canPoll() || polling) return;
+  polling = true;
+  const before = revision;
+  try {
+    const status = await api('status');
+    if (!canPoll() || revision !== before) return;
+    const changed = status.data_version !== data.data_version;
+    const snapshot = changed ? await api('snapshot?reason=poll') : null;
+    if (!canPoll() || revision !== before) return;
+    const showHealth = page === 'Overview' && status.gmail && health?.data_version !== status.data_version;
+    health = status;
+    if (changed) applySnapshot(snapshot);
+    if (!changed && !showHealth) return;
+    const search = $('#search');
+    const focused = search && document.activeElement === search;
+    const selection = focused && [search.selectionStart, search.selectionEnd, search.selectionDirection];
+    render();
+    if (focused) {
+      $('#search').focus({ preventScroll: true });
+      $('#search').setSelectionRange(...selection);
+    }
+  } catch (error) {
+    if (error.name !== 'AbortError' && canPoll()) toast('Refresh failed. Retrying in 30 seconds.');
+  } finally {
+    polling = false;
+  }
+}
+
+setInterval(poll, 30000);
 
 document.addEventListener('click', async (e) => {
   let b = e.target.closest('[data-do]');
   if (!b || busy) return;
   let [a, k, key] = b.dataset.do.split(':');
-  if (['nav', 'filter', 'acct', 'open', 'create', 'lock', 'backup'].includes(a))
+  if (['nav', 'filter', 'acct'].includes(a))
     dialog.close();
   switch (a) {
     case 'close':
@@ -1677,11 +1611,19 @@ document.addEventListener('click', async (e) => {
     case 'confirm':
     case 'dismiss': {
       const { name, amount, cycle, due, detected } = suggestions[k];
-      await commit(d => {
-        if (a === 'dismiss') (d.dismissed ??= []).push(detected);
-        else d.bills.push({ id: id(), name, amount, cycle, due, detected });
-      });
-      done(a === 'dismiss' ? 'Dismissed' : 'Bill added');
+      busy = true;
+      let result;
+      try {
+        result = a === 'dismiss'
+          ? await write('dismissed', null, { detected })
+          : await write('bills', null, { name, amount, cycle, due, detected });
+      } catch (error) {
+        if (unlocked) toast(error.message);
+        return;
+      } finally {
+        busy = false;
+      }
+      done(result.refreshFailed ? 'Saved. Refresh pending.' : a === 'dismiss' ? 'Dismissed' : 'Bill added');
       break;
     }
     case 'edit':
@@ -1699,25 +1641,27 @@ document.addEventListener('click', async (e) => {
     case 'net':
       details();
       break;
-    case 'vault':
+    case 'workspace':
       workspace();
       break;
 
-    case 'lock':
-      lock();
-      break;
     case 'backup':
+      try {
+        if (localVault) await backupVault();
+      } catch (error) {
+        toast(error.message);
+      }
+      break;
+    case 'lock':
       busy = true;
       try {
-        const file = URL.createObjectURL(await seal(vault, data));
-        const link = document.createElement('a');
-        link.href = file;
-        link.download = 'Backup-' + today + '.vault';
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(file), 30000);
-        toast('Encrypted backup download requested');
-      } catch (err) {
-        if (err.name !== 'AbortError') toast(err.message);
+        if (localVault) lock();
+        else {
+          await api('auth/lock', 'POST');
+          lockScreen();
+        }
+      } catch (error) {
+        toast(error.message);
       } finally {
         busy = false;
       }

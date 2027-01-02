@@ -16,6 +16,7 @@ LOCK = threading.Lock()
 LIMIT = 25_000_000
 ASSETS = {
     "/": ("Open.html", "text/html; charset=utf-8"),
+    "/dist/vault.js": ("dist/vault.js", "text/javascript; charset=utf-8"),
     "/dist/app.js": ("dist/app.js", "text/javascript; charset=utf-8"),
     "/dist/style.css": ("dist/style.css", "text/css"),
     "/dist/400Regular.ttf": ("dist/400Regular.ttf", "font/ttf"),
