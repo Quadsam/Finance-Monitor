@@ -190,3 +190,10 @@ secrets/
 .env
 .venv
 NOTES.md
+
+!frontend/dist
+
+*.vault
+*.hc
+*.db-wal
+*.db-shm
