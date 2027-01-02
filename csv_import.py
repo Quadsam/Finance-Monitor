@@ -160,8 +160,41 @@ def map_deseret_category(bank_category: str, description: str) -> tuple[str | No
     return DESERET_CATEGORY_MAP.get(cat_key), 0
 
 
-def parse_deseret_first_csv(csv_path: Path) -> tuple[list[dict], dict[str, int]]:
-    """Parse a Deseret First checking/savings CSV into normalized rows and daily posted balances."""
+def _deseret_row_priority(item: dict) -> tuple[int, int]:
+    """Prefer posted rows over pending rows, then rows that include a running balance."""
+    return (
+        1 if item["status"] == "posted" else 0,
+        1 if item["balance_cents"] is not None else 0,
+    )
+
+
+def deduplicate_deseret_rows(rows: list[dict]) -> tuple[list[dict], int]:
+    """Collapse duplicate non-empty Transaction IDs within one export, keeping the best row at its original position."""
+    keep = [True] * len(rows)
+    best_index_by_tx_id: dict[str, int] = {}
+    duplicates = 0
+
+    for idx, item in enumerate(rows):
+        tx_id = item["transaction_id"]
+        if not tx_id:
+            continue
+        prev_idx = best_index_by_tx_id.get(tx_id)
+        if prev_idx is None:
+            best_index_by_tx_id[tx_id] = idx
+            continue
+        duplicates += 1
+        if _deseret_row_priority(item) > _deseret_row_priority(rows[prev_idx]):
+            keep[prev_idx] = False
+            best_index_by_tx_id[tx_id] = idx
+        else:
+            keep[idx] = False
+
+    deduped = [item for idx, item in enumerate(rows) if keep[idx]]
+    return deduped, duplicates
+
+
+def parse_deseret_first_csv(csv_path: Path) -> tuple[list[dict], dict[str, int], int]:
+    """Parse a Deseret First checking/savings CSV into deduplicated rows, daily posted balances, and in-file duplicate count."""
     parsed_rows: list[dict] = []
     with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
         reader = csv.DictReader(f)
@@ -225,14 +258,16 @@ def parse_deseret_first_csv(csv_path: Path) -> tuple[list[dict], dict[str, int]]
             )
 
     if not parsed_rows:
-        return [], {}
+        return [], {}, 0
 
-    first_date = parsed_rows[0]["posting_date"]
-    last_date = parsed_rows[-1]["posting_date"]
+    deduped_rows, in_file_duplicates = deduplicate_deseret_rows(parsed_rows)
+
+    first_date = deduped_rows[0]["posting_date"]
+    last_date = deduped_rows[-1]["posting_date"]
     newest_first = first_date >= last_date
 
     daily_balances: dict[str, int] = {}
-    for item in parsed_rows:
+    for item in deduped_rows:
         # Exclude pending rows from posted balance snapshots even if Balance is populated
         if item["status"] != "posted" or item["balance_cents"] is None:
             continue
@@ -242,7 +277,7 @@ def parse_deseret_first_csv(csv_path: Path) -> tuple[list[dict], dict[str, int]]
         else:
             daily_balances[dt] = item["balance_cents"]
 
-    return parsed_rows, daily_balances
+    return deduped_rows, daily_balances, in_file_duplicates
 
 
 def import_deseret_first_csv(
@@ -253,8 +288,14 @@ def import_deseret_first_csv(
     account_id: int | str | None = None,
     db_path: Path | str | None = None,
     source_ref: str | None = None,
+    clear_stale_pending: bool = False,
 ) -> dict[str, object]:
-    """Import a Deseret First CSV into SQLite and return a structured summary dict."""
+    """Import a Deseret First CSV into SQLite and return a structured summary dict.
+
+    Same-Transaction-ID pending -> posted promotions run safely even on partial
+    exports. Range-based stale pending cleanup is opt-in via
+    clear_stale_pending=True.
+    """
     path = Path(csv_path)
     if not path.exists():
         raise FileNotFoundError(f"CSV file not found: {path}")
@@ -266,7 +307,7 @@ def import_deseret_first_csv(
         init_db()
 
     snapshot_ref = _sanitize_filename(source_ref, fallback=path.name)
-    parsed_rows, daily_balances = parse_deseret_first_csv(path)
+    parsed_rows, daily_balances, in_file_duplicates = parse_deseret_first_csv(path)
 
     conn = get_connection(target_db) if target_db is not None else get_connection()
     try:
@@ -295,7 +336,7 @@ def import_deseret_first_csv(
             max_date = max(item["posting_date"] for item in parsed_rows)
 
             inserted = 0
-            skipped = 0
+            skipped = in_file_duplicates
             cleared_pending = 0
             kept_annotated_pending = 0
             occurrence_counts: dict[tuple, int] = defaultdict(int)
@@ -372,31 +413,33 @@ def import_deseret_first_csv(
                     cleared_pending += 1
                     inserted += 1
 
-            # Clear stale unannotated pending rows superseded within this date window
-            existing_pending = conn.execute(
-                """
-                SELECT id, import_hash, category, notes, matched_email_id
-                FROM transactions
-                WHERE account_id = ?
-                  AND source = 'csv_import'
-                  AND status = 'pending'
-                  AND posting_date BETWEEN ? AND ?
-                """,
-                (resolved_id, min_date, max_date),
-            ).fetchall()
+            # Only sweep stale pending rows when the caller confirms this export
+            # covers the full date range.
+            if clear_stale_pending:
+                existing_pending = conn.execute(
+                    """
+                    SELECT id, import_hash, category, notes, matched_email_id
+                    FROM transactions
+                    WHERE account_id = ?
+                      AND source = 'csv_import'
+                      AND status = 'pending'
+                      AND posting_date BETWEEN ? AND ?
+                    """,
+                    (resolved_id, min_date, max_date),
+                ).fetchall()
 
-            for pending_row in existing_pending:
-                if pending_row["import_hash"] in new_pending_hashes:
-                    continue
-                has_annotation = any(
-                    pending_row[col] is not None
-                    for col in ("category", "notes", "matched_email_id")
-                )
-                if has_annotation:
-                    kept_annotated_pending += 1
-                    continue
-                conn.execute("DELETE FROM transactions WHERE id = ?", (pending_row["id"],))
-                cleared_pending += 1
+                for pending_row in existing_pending:
+                    if pending_row["import_hash"] in new_pending_hashes:
+                        continue
+                    has_annotation = any(
+                        pending_row[col] is not None
+                        for col in ("category", "notes", "matched_email_id")
+                    )
+                    if has_annotation:
+                        kept_annotated_pending += 1
+                        continue
+                    conn.execute("DELETE FROM transactions WHERE id = ?", (pending_row["id"],))
+                    cleared_pending += 1
 
             for item in parsed_rows:
                 if item["import_hash"] in promoted_hashes:
@@ -465,6 +508,7 @@ def import_csv_file(
     db_path: Path | str | None = None,
     source_ref: str | None = None,
     bank: str = "auto",
+    clear_stale_pending: bool = False,
 ) -> dict[str, object]:
     """Auto-detect Chase vs. Deseret First CSV and dispatch to the matching importer."""
     path = Path(csv_path)
@@ -480,6 +524,7 @@ def import_csv_file(
             account_id=account_id,
             db_path=db_path,
             source_ref=source_ref,
+            clear_stale_pending=clear_stale_pending,
         )
     if chosen_bank == "deseret_first":
         return import_deseret_first_csv(
@@ -489,6 +534,7 @@ def import_csv_file(
             account_id=account_id,
             db_path=db_path,
             source_ref=source_ref,
+            clear_stale_pending=clear_stale_pending,
         )
     raise ValueError(
         f"Unsupported bank format '{chosen_bank}'. Expected 'auto', 'chase', or 'deseret_first'."
@@ -502,6 +548,7 @@ def import_csv_text(
     filename: str = "upload.csv",
     db_path: Path | str | None = None,
     bank: str = "auto",
+    clear_stale_pending: bool = False,
 ) -> dict[str, object]:
     """Import raw CSV text (e.g., from POST /api/import-csv) via a temporary file cleaned up in finally."""
     encoded_size = len(csv_text.encode("utf-8"))
@@ -529,6 +576,7 @@ def import_csv_text(
             db_path=db_path,
             source_ref=safe_name,
             bank=bank,
+            clear_stale_pending=clear_stale_pending,
         )
     finally:
         if tmp_path is not None:
@@ -561,6 +609,14 @@ def main() -> None:
         help="Optional SQLite database path override (defaults to config.DB_PATH)",
     )
     parser.add_argument(
+        "--clear-stale-pending",
+        action="store_true",
+        help=(
+            "Remove unannotated pending CSV rows inside this export's date range "
+            "that are missing from the CSV. Use only for complete date-range exports."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print import summary as JSON instead of human-readable text",
@@ -579,6 +635,7 @@ def main() -> None:
                 account_id=args.account_id,
                 db_path=args.db,
                 bank=args.bank,
+                clear_stale_pending=args.clear_stale_pending,
             )
         print(json.dumps(result, indent=2))
         return
@@ -590,6 +647,7 @@ def main() -> None:
         account_id=args.account_id,
         db_path=args.db,
         bank=args.bank,
+        clear_stale_pending=args.clear_stale_pending,
     )
     if (
         result["inserted"] == 0

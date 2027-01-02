@@ -185,7 +185,7 @@ def parse_chase_csv(csv_path: Path) -> tuple[list[dict], dict[str, int]]:
 def format_import_summary(result: dict, label: str) -> str:
     summary = (
         f"Imported {label} into '{result['account_name']}' ({result['bank']}): "
-        f"{result['inserted']} inserted, {result['skipped']} skipped (already present), "
+        f"{result['inserted']} inserted, {result['skipped']} skipped (already present or duplicate), "
         f"{result['stale_pending_cleared']} stale pending cleared, "
         f"{result['snapshots_recorded']} daily balance snapshot(s) updated."
     )
@@ -205,8 +205,14 @@ def import_csv(
     account_id: int | str | None = None,
     db_path: Path | str | None = None,
     source_ref: str | None = None,
+    clear_stale_pending: bool = False,
 ) -> dict[str, object]:
-    """Import a Chase CSV into SQLite and return a structured summary dict."""
+    """Import a Chase CSV into SQLite and return a structured summary dict.
+
+    Stale pending cleanup is opt-in (clear_stale_pending=True) because a CSV
+    export does not indicate whether it covers every transaction in its date
+    range.
+    """
     path = Path(csv_path)
     if not path.exists():
         raise FileNotFoundError(f"CSV file not found: {path}")
@@ -273,31 +279,33 @@ def import_csv(
                 if item["status"] == "pending":
                     new_pending_hashes.add(import_hash)
 
-            # Remove stale unannotated pending rows superseded by this CSV window
-            existing_pending = conn.execute(
-                """
-                SELECT id, import_hash, category, notes, matched_email_id
-                FROM transactions
-                WHERE account_id = ?
-                  AND source = 'csv_import'
-                  AND status = 'pending'
-                  AND posting_date BETWEEN ? AND ?
-                """,
-                (resolved_id, min_date, max_date),
-            ).fetchall()
+            # Only sweep stale pending rows when the caller confirms this export
+            # covers the full date range.
+            if clear_stale_pending:
+                existing_pending = conn.execute(
+                    """
+                    SELECT id, import_hash, category, notes, matched_email_id
+                    FROM transactions
+                    WHERE account_id = ?
+                      AND source = 'csv_import'
+                      AND status = 'pending'
+                      AND posting_date BETWEEN ? AND ?
+                    """,
+                    (resolved_id, min_date, max_date),
+                ).fetchall()
 
-            for pending_row in existing_pending:
-                if pending_row["import_hash"] in new_pending_hashes:
-                    continue
-                has_annotation = any(
-                    pending_row[col] is not None
-                    for col in ("category", "notes", "matched_email_id")
-                )
-                if has_annotation:
-                    kept_annotated_pending += 1
-                    continue
-                conn.execute("DELETE FROM transactions WHERE id = ?", (pending_row["id"],))
-                cleared_pending += 1
+                for pending_row in existing_pending:
+                    if pending_row["import_hash"] in new_pending_hashes:
+                        continue
+                    has_annotation = any(
+                        pending_row[col] is not None
+                        for col in ("category", "notes", "matched_email_id")
+                    )
+                    if has_annotation:
+                        kept_annotated_pending += 1
+                        continue
+                    conn.execute("DELETE FROM transactions WHERE id = ?", (pending_row["id"],))
+                    cleared_pending += 1
 
             for item in parsed_rows:
                 cur = conn.execute(
@@ -373,6 +381,14 @@ def main() -> None:
         help="Optional SQLite database path override (defaults to config.DB_PATH)",
     )
     parser.add_argument(
+        "--clear-stale-pending",
+        action="store_true",
+        help=(
+            "Remove unannotated pending CSV rows inside this export's date range "
+            "that are missing from the CSV. Use only for complete date-range exports."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print import summary as JSON instead of human-readable text",
@@ -390,6 +406,7 @@ def main() -> None:
                 account_type=args.type,
                 account_id=args.account_id,
                 db_path=args.db,
+                clear_stale_pending=args.clear_stale_pending,
             )
         print(json.dumps(result, indent=2))
         return
@@ -400,6 +417,7 @@ def main() -> None:
         account_type=args.type,
         account_id=args.account_id,
         db_path=args.db,
+        clear_stale_pending=args.clear_stale_pending,
     )
     if (
         result["inserted"] == 0
